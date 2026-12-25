@@ -1,13 +1,15 @@
 package com.fpsgogogo.asyncwarp.vulkan;
 
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
+import com.fpsgogogo.asyncwarp.core.CameraTrajectoryTracker;
 import com.fpsgogogo.asyncwarp.core.FrameMailbox;
 import com.fpsgogogo.asyncwarp.core.FramePose;
 import com.fpsgogogo.asyncwarp.core.SharedFrameSlot;
 import com.fpsgogogo.asyncwarp.input.RawInputMouseTracker;
 import com.fpsgogogo.asyncwarp.win32.Win32Util;
-import org.joml.Matrix3f;
+import org.joml.Matrix4f;
 import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.Configuration;
 import org.lwjgl.system.MemoryStack;
@@ -23,11 +25,14 @@ import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK11;
 import org.lwjgl.vulkan.VK13;
 import org.lwjgl.vulkan.VkApplicationInfo;
+import org.lwjgl.vulkan.VkBufferCreateInfo;
+import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
 import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
 import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
+import org.lwjgl.vulkan.VkDescriptorBufferInfo;
 import org.lwjgl.vulkan.VkDescriptorImageInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolCreateInfo;
 import org.lwjgl.vulkan.VkDescriptorPoolSize;
@@ -39,10 +44,10 @@ import org.lwjgl.vulkan.VkDeviceCreateInfo;
 import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
 import org.lwjgl.vulkan.VkExtensionProperties;
 import org.lwjgl.vulkan.VkFenceCreateInfo;
-import org.lwjgl.vulkan.VkFormatProperties;
 import org.lwjgl.vulkan.VkImageBlit;
 import org.lwjgl.vulkan.VkImageCreateInfo;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
+import org.lwjgl.vulkan.VkImageSubresourceRange;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkInstance;
 import org.lwjgl.vulkan.VkInstanceCreateInfo;
@@ -60,6 +65,7 @@ import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkPresentIdKHR;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkPushConstantRange;
+import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
@@ -92,21 +98,31 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * Dedicated 165Hz Vulkan AsyncWarp presentation & 3DoF reprojection engine.
+ * Dedicated 165Hz Vulkan AsyncWarp presentation & 3DoF/6DoF reprojection engine (Phase 2).
  *
- * Runs completely decoupled on its own high-priority thread ("AsyncWarp-Present"):
- *  - Owns VkInstance (512KB MemoryStack), UUID-matched VkPhysicalDevice (CMP 40HX), VkDevice,
- *    dedicated Async Compute queue (QueueFamily[2]) + Present queue (QueueFamily[0]),
- *    Win32 VkSurfaceKHR, VkSwapchainKHR, and hot-reloadable 3DoF compute pipeline.
- *  - Paces presentation via VK_KHR_present_wait + late-latch (in VSync mode) or high-precision
- *    frame timer (custom 1-1000 FPS mode).
- *  - Reads RawInputMouseTracker at the latest possible instant (~1.2ms before VBlank), computes
- *    exact 3DoF rotation delta against the mailbox frame's captured MC camera pose, dispatches
- *    the compute warp (~0.15ms), and presents directly to the child overlay HWND.
+ * Pipeline stages (all hot-reloadable GLSL compute shaders):
+ *  - Fast Path (`reproject_3dof.comp`):
+ *      1) Menus/non-split: exact 1:1 passthrough from overlayColor
+ *      2) In-world stationary: exact 1:1 integer center crop from Overscan world + Hand/HUD composite
+ *      3) Pure rotation (3DoF or zero translation): Overscan-aware rotation warp + Hand/HUD composite
+ *  - Full 6DoF Path (when translation > 1e-4 blocks and mode == DOF_6):
+ *      Pass 1 (`reproject_6dof_splat.comp`): crack-free forward depth splat -> curDepthMin (full-res)
+ *                                            + optional half-res history depth splat -> histDepthMin
+ *      Pass 2 (`reproject_6dof_resolve.comp`): exact backward 6DoF shading + 3DoF sky separation
+ *                                              + Layer 2 history 3D frame backfill
+ *      Pass 3a (`reproject_6dof_pull.comp`): 5-level depth-aware background-biased pyramid downsample
+ *      Pass 3b+4 (`reproject_6dof_push.comp`): pyramid upsample hole fill + crisp unwarped Hand/2D HUD composite
  */
 public final class VulkanWarpRenderer {
-    private static final String SHADER_3DOF_FILE = "reproject_3dof.comp";
-    private static final int PUSH_CONSTANT_BYTES = 96; // 6 x vec4
+    private static final String SHADER_FAST = "reproject_3dof.comp";
+    private static final String SHADER_SPLAT = "reproject_6dof_splat.comp";
+    private static final String SHADER_RESOLVE = "reproject_6dof_resolve.comp";
+    private static final String SHADER_PULL = "reproject_6dof_pull.comp";
+    private static final String SHADER_PUSH = "reproject_6dof_push.comp";
+
+    private static final int UBO_SIZE_BYTES = 704; // 10 x mat4 (640B) + 4 x vec4 (64B)
+    private static final int PUSH_16_BYTES = 16;   // ivec4
+    private static final int PYR_LEVELS = 5;       // 1/2, 1/4, 1/8, 1/16, 1/32
 
     static {
         Integer cur = Configuration.STACK_SIZE.get();
@@ -115,11 +131,37 @@ public final class VulkanWarpRenderer {
         }
     }
 
+    private static final class GpuImage {
+        long image;
+        long memory;
+        long view;
+        int width;
+        int height;
+
+        void destroy(VkDevice dev) {
+            if (view != 0L) {
+                VK10.vkDestroyImageView(dev, view, null);
+                view = 0L;
+            }
+            if (image != 0L) {
+                VK10.vkDestroyImage(dev, image, null);
+                image = 0L;
+            }
+            if (memory != 0L) {
+                VK10.vkFreeMemory(dev, memory, null);
+                memory = 0L;
+            }
+            width = 0;
+            height = 0;
+        }
+    }
+
     private final long hInstance;
     private final long overlayHwnd;
     private final byte[] targetGlUuid;
     private final FrameMailbox mailbox;
     private final RawInputMouseTracker rawInput;
+    private final CameraTrajectoryTracker trajectory;
     private final ShaderCompiler shaderCompiler;
     private final Logger log;
 
@@ -133,7 +175,7 @@ public final class VulkanWarpRenderer {
     private Thread thread;
     private volatile Throwable initFailure;
 
-    // Vulkan core handles (read by RenderThread ONLY after initLatch opens and BEFORE shutdown begins)
+    // Vulkan core handles
     private volatile VkInstance vkInstance;
     private volatile VkPhysicalDevice physicalDevice;
     private volatile VkDevice device;
@@ -147,7 +189,8 @@ public final class VulkanWarpRenderer {
     private VkQueue computeQueue;
 
     private boolean presentWaitEnabled = false;
-    private boolean directSwapchainStorage = false;
+    private float timestampPeriodNs = 1.0f;
+    private boolean timestampsSupported = false;
     private int swapchainFormat = VK10.VK_FORMAT_B8G8R8A8_UNORM;
     private int swapchainColorSpace = KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     private int activePresentMode = KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
@@ -160,27 +203,49 @@ public final class VulkanWarpRenderer {
     private long[] swapchainImages = new long[0];
     private long[] swapchainViews = new long[0];
 
-    // Fallback offscreen compute output (only created if swapchain doesn't support STORAGE_BIT)
-    private long fallbackOutImage = 0L;
-    private long fallbackOutMemory = 0L;
-    private long fallbackOutView = 0L;
+    // Offscreen output & 6DoF intermediate images (recreated with swapchain size)
+    private final GpuImage finalOutImg = new GpuImage();
+    private final GpuImage curDepthMinImg = new GpuImage();
+    private final GpuImage histDepthMinImg = new GpuImage();
+    private final GpuImage warpColorImg = new GpuImage();
+    private final GpuImage warpDepthImg = new GpuImage();
+    private final GpuImage[] pyrColor = new GpuImage[PYR_LEVELS];
+    private final GpuImage[] pyrDepth = new GpuImage[PYR_LEVELS];
 
-    // Compute pipeline & sync objects
+    // Samplers, UBO, descriptor layouts, pipeline layouts, compute pipelines
     private long linearSampler = 0L;
-    private long descriptorSetLayout = 0L;
-    private long pipelineLayout = 0L;
-    private long computePipeline = 0L;
+    private long nearestSampler = 0L;
+
+    private long uboBuffer = 0L;
+    private long uboMemory = 0L;
+    private long uboMappedAddr = 0L;
+
+    private long fastDsl = 0L, fastPipeLayout = 0L, fastPipeline = 0L;
+    private long splatDsl = 0L, splatPipeLayout = 0L, splatPipeline = 0L;
+    private long resolveDsl = 0L, resolvePipeLayout = 0L, resolvePipeline = 0L;
+    private long pullDsl = 0L, pullPipeLayout = 0L, pullPipeline = 0L;
+    private long pushDsl = 0L, pushPipeLayout = 0L, pushPipeline = 0L;
+
     private long descriptorPool = 0L;
-    private long descriptorSet = 0L;
+    private long fastDs = 0L;
+    private long splatCurDs = 0L;
+    private long splatHistDs = 0L;
+    private long resolveDs = 0L;
+    private final long[] pullDs = new long[PYR_LEVELS];
+    private final long[] pushDs = new long[PYR_LEVELS - 1];
+    private long finalCompositeDs = 0L;
+
     private long computeCmdPool = 0L;
     private VkCommandBuffer computeCmdBuf;
     private long imageAvailableSem = 0L;
     private long renderFinishedSem = 0L;
     private long inFlightFence = 0L;
+    private long timestampQueryPool = 0L;
 
-    // Shader hot-reload tracking
-    private Path shaderDiskPath;
-    private long shaderLastModified = 0L;
+    // Hot-reload tracking for all 5 shaders
+    private final String[] shaderNames = {SHADER_FAST, SHADER_SPLAT, SHADER_RESOLVE, SHADER_PULL, SHADER_PUSH};
+    private final Path[] shaderDiskPaths = new Path[5];
+    private final long[] shaderLastMod = new long[5];
     private long lastShaderPollNanos = 0L;
 
     // Pacing state
@@ -189,18 +254,22 @@ public final class VulkanWarpRenderer {
     private long lastVblankNanos = 0L;
     private double ewmaRefreshPeriodNs = 1_000_000_000.0 / 165.0;
 
-    // Telemetry (lock-free volatile reads for F3 overlay & console logs)
+    // Telemetry
     private volatile double warpFps = 0.0;
     private volatile double lastComputeMs = 0.0;
     private volatile double ewmaComputeMs = 0.0;
-    private volatile double lastFrameIntervalMs = 0.0;
+    private volatile double ewmaGpuTimestampMs = 0.0;
     private volatile double p99FrameIntervalMs = 0.0;
     private volatile float lastYawDeltaDeg = 0.0f;
     private volatile float lastPitchDeltaDeg = 0.0f;
+    private volatile float lastPosDeltaLen = 0.0f;
+    private volatile String lastActivePathName = "INIT";
     private volatile long totalWarpedFrames = 0L;
+    private volatile long phase2Test6DoFFrames = 0L;
     private volatile boolean presentingLive = false;
+    private final AtomicBoolean debugDumpRequested = new AtomicBoolean(false);
+    private final Path debugDumpDir;
 
-    // Ring buffer for p99 frame-time calculation
     private final double[] intervalWindowMs = new double[256];
     private int intervalCursor = 0;
     private int intervalCount = 0;
@@ -212,6 +281,7 @@ public final class VulkanWarpRenderer {
             int initialRefreshHz,
             FrameMailbox mailbox,
             RawInputMouseTracker rawInput,
+            CameraTrajectoryTracker trajectory,
             Path gameDir,
             Logger log
     ) {
@@ -222,13 +292,16 @@ public final class VulkanWarpRenderer {
         this.ewmaRefreshPeriodNs = 1_000_000_000.0 / Math.max(30, initialRefreshHz);
         this.mailbox = mailbox;
         this.rawInput = rawInput;
+        this.trajectory = trajectory;
         this.shaderCompiler = new ShaderCompiler(gameDir, log);
+        this.debugDumpDir = gameDir.resolve("phase2_test");
         this.log = log;
+        for (int i = 0; i < PYR_LEVELS; i++) {
+            pyrColor[i] = new GpuImage();
+            pyrDepth[i] = new GpuImage();
+        }
     }
 
-    /**
-     * Starts the Vulkan AsyncWarp thread and blocks until VkDevice is initialized (or fails).
-     */
     public boolean startAndAwaitDevice() {
         if (!running.compareAndSet(false, true)) return ready.get();
         CountDownLatch initLatch = new CountDownLatch(1);
@@ -237,7 +310,7 @@ public final class VulkanWarpRenderer {
         thread.setPriority(Thread.MAX_PRIORITY);
         thread.start();
         try {
-            if (!initLatch.await(10, TimeUnit.SECONDS)) {
+            if (!initLatch.await(12, TimeUnit.SECONDS)) {
                 log.error("[AsyncWarp][VK] Timed out waiting for Vulkan initialization!");
                 return false;
             }
@@ -252,7 +325,6 @@ public final class VulkanWarpRenderer {
         return ready.get();
     }
 
-    /** Stops and joins the 165Hz present loop while keeping VkDevice alive so FrameMailbox can destroy its slots first. */
     public void stopLoopKeepDevice() {
         if (!running.compareAndSet(true, false)) return;
         ready.set(false);
@@ -271,7 +343,6 @@ public final class VulkanWarpRenderer {
         }
     }
 
-    /** Destroys swapchain, pipelines, VkDevice, VkSurfaceKHR, and VkInstance. Call AFTER mailbox.destroyOnRenderThread(). */
     public void destroyVulkanCore() {
         cleanupVulkan();
     }
@@ -293,83 +364,35 @@ public final class VulkanWarpRenderer {
         }
     }
 
-    public VkPhysicalDevice getPhysicalDevice() {
-        return physicalDevice;
-    }
-
-    public VkDevice getDevice() {
-        return device;
-    }
-
-    public String getDeviceName() {
-        return deviceName;
-    }
-
-    public boolean isReady() {
-        return ready.get();
-    }
-
-    public boolean isPresentingLive() {
-        return presentingLive;
-    }
-
-    public boolean isDedicatedComputeQueue() {
-        return dedicatedComputeQueue;
-    }
-
-    public boolean isPresentWaitEnabled() {
-        return presentWaitEnabled;
-    }
-
-    public boolean isDirectSwapchainStorage() {
-        return directSwapchainStorage;
-    }
-
-    public int getSwapchainWidth() {
-        return swapchainWidth;
-    }
-
-    public int getSwapchainHeight() {
-        return swapchainHeight;
-    }
-
-    public String getActivePresentModeName() {
-        return presentModeName(activePresentMode);
-    }
-
-    public double getWarpFps() {
-        return warpFps;
-    }
-
-    public double getLastComputeMs() {
-        return lastComputeMs;
-    }
-
-    public double getEwmaComputeMs() {
-        return ewmaComputeMs;
-    }
-
-    public double getP99FrameIntervalMs() {
-        return p99FrameIntervalMs;
-    }
-
-    public float getLastYawDeltaDeg() {
-        return lastYawDeltaDeg;
-    }
-
-    public float getLastPitchDeltaDeg() {
-        return lastPitchDeltaDeg;
-    }
-
-    public long getTotalWarpedFrames() {
-        return totalWarpedFrames;
-    }
+    public VkPhysicalDevice getPhysicalDevice() { return physicalDevice; }
+    public VkDevice getDevice() { return device; }
+    public String getDeviceName() { return deviceName; }
+    public boolean isReady() { return ready.get(); }
+    public boolean isPresentingLive() { return presentingLive; }
+    public boolean isDedicatedComputeQueue() { return dedicatedComputeQueue; }
+    public boolean isPresentWaitEnabled() { return presentWaitEnabled; }
+    public int getSwapchainWidth() { return swapchainWidth; }
+    public int getSwapchainHeight() { return swapchainHeight; }
+    public int getSwapchainImageCount() { return swapchainImages.length; }
+    public String getActivePresentModeName() { return presentModeName(activePresentMode); }
+    public double getWarpFps() { return warpFps; }
+    public double getLastComputeMs() { return lastComputeMs; }
+    public double getEwmaComputeMs() { return ewmaComputeMs; }
+    public double getEwmaGpuTimestampMs() { return ewmaGpuTimestampMs; }
+    public double getP99FrameIntervalMs() { return p99FrameIntervalMs; }
+    public float getLastYawDeltaDeg() { return lastYawDeltaDeg; }
+    public float getLastPitchDeltaDeg() { return lastPitchDeltaDeg; }
+    public float getLastPosDeltaLen() { return lastPosDeltaLen; }
+    public String getLastActivePathName() { return lastActivePathName; }
+    public long getTotalWarpedFrames() { return totalWarpedFrames; }
+    public long getPhase2Test6DoFFrames() { return phase2Test6DoFFrames; }
+    public void requestDebugDumpOnce() { debugDumpRequested.set(true); }
 
     private void runLoop(CountDownLatch initLatch) {
         Win32Util.timeBeginPeriod(1);
         try {
             initVulkanCore();
-            initComputePipelineAndResources();
+            initPipelinesAndStaticResources();
             ready.set(true);
             initLatch.countDown();
 
@@ -389,9 +412,12 @@ public final class VulkanWarpRenderer {
         }
     }
 
+    // =========================================================================
+    // Vulkan Core Initialization
+    // =========================================================================
+
     private void initVulkanCore() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            // 1. Create VkInstance
             IntBuffer instExtCount = stack.mallocInt(1);
             checkVk(VK10.vkEnumerateInstanceExtensionProperties((ByteBuffer) null, instExtCount, null),
                     "vkEnumerateInstanceExtensionProperties(count)");
@@ -419,9 +445,9 @@ public final class VulkanWarpRenderer {
             VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_APPLICATION_INFO)
                     .pApplicationName(stack.UTF8("AsyncWarp"))
-                    .applicationVersion(VK10.VK_MAKE_VERSION(0, 1, 0))
+                    .applicationVersion(VK10.VK_MAKE_VERSION(0, 2, 0))
                     .pEngineName(stack.UTF8("AsyncWarpEngine"))
-                    .engineVersion(VK10.VK_MAKE_VERSION(0, 1, 0))
+                    .engineVersion(VK10.VK_MAKE_VERSION(0, 2, 0))
                     .apiVersion(VK13.VK_API_VERSION_1_3);
             VkInstanceCreateInfo instCi = VkInstanceCreateInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
@@ -431,7 +457,6 @@ public final class VulkanWarpRenderer {
             checkVk(VK10.vkCreateInstance(instCi, null, pInst), "vkCreateInstance");
             this.vkInstance = new VkInstance(pInst.get(0), instCi);
 
-            // 2. Create Win32 VkSurfaceKHR on child overlay HWND
             VkWin32SurfaceCreateInfoKHR surfCi = VkWin32SurfaceCreateInfoKHR.calloc(stack)
                     .sType(KHRWin32Surface.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR)
                     .hinstance(hInstance)
@@ -441,10 +466,8 @@ public final class VulkanWarpRenderer {
                     "vkCreateWin32SurfaceKHR");
             this.surface = pSurf.get(0);
 
-            // 3. Select physical device deduplicated by UUID, matching OpenGL's active GPU
             selectPhysicalDevice(stack);
 
-            // 4. Inspect device extensions & present_wait features
             IntBuffer devExtCount = stack.mallocInt(1);
             checkVk(VK10.vkEnumerateDeviceExtensionProperties(physicalDevice, (ByteBuffer) null, devExtCount, null),
                     "vkEnumerateDeviceExtensionProperties(count)");
@@ -495,31 +518,17 @@ public final class VulkanWarpRenderer {
                 }
             }
 
-            // 5. Find queue families: Graphics+Present
             findQueueFamilies(stack);
-
-            // Use an offscreen RGBA8 compute target + hardware vkCmdBlitImage onto the WSI swapchain on presentQueueFamily.
-            // Why?
-            //  1) Avoids SPIR-V rgba8 <-> BGRA8 format mismatch on Windows swapchains.
-            //  2) Avoids WDDM cross-adapter / OBS / RTSS layer issues with STORAGE_BIT or non-graphics queues touching WSI images.
-            //  3) Already sets up the offscreen RGBA8 output target needed for Phase 2 6DoF multi-pass + HUD compositing!
             chooseSurfaceFormat(stack);
-            this.directSwapchainStorage = false;
+            // Run compute + blit + present on Graphics+Compute+Present queue family (QF0 on CMP 40HX)
             this.computeQueueFamily = this.presentQueueFamily;
             this.dedicatedComputeQueue = false;
 
-            boolean separateQueues = (computeQueueFamily != presentQueueFamily);
-            VkDeviceQueueCreateInfo.Buffer queueCis = VkDeviceQueueCreateInfo.calloc(separateQueues ? 2 : 1, stack);
+            VkDeviceQueueCreateInfo.Buffer queueCis = VkDeviceQueueCreateInfo.calloc(1, stack);
             queueCis.get(0)
                     .sType(VK10.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
                     .queueFamilyIndex(presentQueueFamily)
                     .pQueuePriorities(stack.floats(1.0f));
-            if (separateQueues) {
-                queueCis.get(1)
-                        .sType(VK10.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
-                        .queueFamilyIndex(computeQueueFamily)
-                        .pQueuePriorities(stack.floats(1.0f));
-            }
 
             PointerBuffer ppDevExts = stack.mallocPointer(enabledDevExts.size());
             for (String e : enabledDevExts) {
@@ -540,16 +549,10 @@ public final class VulkanWarpRenderer {
             PointerBuffer pQ = stack.mallocPointer(1);
             VK10.vkGetDeviceQueue(device, presentQueueFamily, 0, pQ);
             this.presentQueue = new VkQueue(pQ.get(0), device);
-            if (separateQueues) {
-                VK10.vkGetDeviceQueue(device, computeQueueFamily, 0, pQ);
-                this.computeQueue = new VkQueue(pQ.get(0), device);
-            } else {
-                this.computeQueue = this.presentQueue;
-            }
+            this.computeQueue = this.presentQueue;
 
-            log.info("[AsyncWarp][VK] Initialized '{}' | presentQ={} computeQ={} (dedicated={}) | directStorage={} | presentWait={}",
-                    deviceName, presentQueueFamily, computeQueueFamily, dedicatedComputeQueue,
-                    directSwapchainStorage, presentWaitEnabled);
+            log.info("[AsyncWarp][VK] Initialized '{}' | queueFamily={} | presentWait={} | timestamps={} (period={}ns)",
+                    deviceName, presentQueueFamily, presentWaitEnabled, timestampsSupported, timestampPeriodNs);
         }
     }
 
@@ -565,6 +568,7 @@ public final class VulkanWarpRenderer {
 
         Map<String, VkPhysicalDevice> byUuid = new LinkedHashMap<>();
         Map<String, String> names = new LinkedHashMap<>();
+        Map<String, Float> tsPeriods = new LinkedHashMap<>();
         String targetHex = targetGlUuid != null ? bytesToHex(targetGlUuid) : null;
 
         for (int i = 0; i < rawCount; i++) {
@@ -582,16 +586,17 @@ public final class VulkanWarpRenderer {
             if (!byUuid.containsKey(hex)) {
                 byUuid.put(hex, pd);
                 names.put(hex, props2.properties().deviceNameString());
+                tsPeriods.put(hex, props2.properties().limits().timestampPeriod());
             }
         }
 
-        if (targetHex != null && byUuid.containsKey(targetHex)) {
-            this.physicalDevice = byUuid.get(targetHex);
-            this.deviceName = names.get(targetHex);
-        } else {
-            var first = byUuid.entrySet().iterator().next();
-            this.physicalDevice = first.getValue();
-            this.deviceName = names.get(first.getKey());
+        String chosenHex = (targetHex != null && byUuid.containsKey(targetHex))
+                ? targetHex
+                : byUuid.keySet().iterator().next();
+        this.physicalDevice = byUuid.get(chosenHex);
+        this.deviceName = names.get(chosenHex);
+        this.timestampPeriodNs = tsPeriods.getOrDefault(chosenHex, 1.0f);
+        if (targetHex != null && !targetHex.equals(chosenHex)) {
             log.warn("[AsyncWarp][VK] GL UUID {} not matched; falling back to '{}'", targetHex, deviceName);
         }
     }
@@ -604,38 +609,19 @@ public final class VulkanWarpRenderer {
         VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, countBuf, props);
 
         IntBuffer supported = stack.mallocInt(1);
-        int dedicatedCompute = -1;
-        int anyCompute = -1;
-
         for (int i = 0; i < count; i++) {
             int flags = props.get(i).queueFlags();
             boolean g = (flags & VK10.VK_QUEUE_GRAPHICS_BIT) != 0;
             boolean c = (flags & VK10.VK_QUEUE_COMPUTE_BIT) != 0;
             checkVk(KHRSurface.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, supported),
                     "vkGetPhysicalDeviceSurfaceSupportKHR");
-            boolean canPresent = supported.get(0) == VK10.VK_TRUE;
-
-            if (g && canPresent && presentQueueFamily < 0) {
+            if (g && c && supported.get(0) == VK10.VK_TRUE) {
                 presentQueueFamily = i;
-            }
-            if (c && !g && dedicatedCompute < 0) {
-                dedicatedCompute = i;
-            }
-            if (c && anyCompute < 0) {
-                anyCompute = i;
+                timestampsSupported = props.get(i).timestampValidBits() > 0 && timestampPeriodNs > 0.0f;
+                return;
             }
         }
-
-        if (presentQueueFamily < 0) {
-            throw new IllegalStateException("No Vulkan queue family supports graphics + Win32 present");
-        }
-        if (dedicatedCompute >= 0) {
-            computeQueueFamily = dedicatedCompute;
-            dedicatedComputeQueue = true;
-        } else {
-            computeQueueFamily = anyCompute >= 0 ? anyCompute : presentQueueFamily;
-            dedicatedComputeQueue = false;
-        }
+        throw new IllegalStateException("No Vulkan queue family supports graphics + compute + Win32 present");
     }
 
     private void chooseSurfaceFormat(MemoryStack stack) {
@@ -646,7 +632,6 @@ public final class VulkanWarpRenderer {
         checkVk(KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, fmtCount, fmts),
                 "vkGetPhysicalDeviceSurfaceFormatsKHR(list)");
 
-        // Prefer non-sRGB UNORM because Minecraft's mainRenderTarget is already gamma-encoded RGBA8
         for (int i = 0; i < fmts.capacity(); i++) {
             int f = fmts.get(i).format();
             int cs = fmts.get(i).colorSpace();
@@ -661,82 +646,107 @@ public final class VulkanWarpRenderer {
         swapchainColorSpace = fmts.get(0).colorSpace();
     }
 
-    private void initComputePipelineAndResources() {
+    // =========================================================================
+    // Pipelines, UBO, Descriptor Sets, Timestamp Query Pool
+    // =========================================================================
+
+    private void initPipelinesAndStaticResources() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            // Linear sampler with clamp-to-edge
-            VkSamplerCreateInfo sampCi = VkSamplerCreateInfo.calloc(stack)
-                    .sType(VK10.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
-                    .magFilter(VK10.VK_FILTER_LINEAR)
-                    .minFilter(VK10.VK_FILTER_LINEAR)
-                    .mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
-                    .addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-                    .addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
-                    .addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-            LongBuffer pSamp = stack.mallocLong(1);
-            checkVk(VK10.vkCreateSampler(device, sampCi, null, pSamp), "vkCreateSampler");
-            linearSampler = pSamp.get(0);
+            linearSampler = createSampler(stack, VK10.VK_FILTER_LINEAR);
+            nearestSampler = createSampler(stack, VK10.VK_FILTER_NEAREST);
+            createMappedUbo(stack);
 
-            // Descriptor set layout: binding 0 = srcColor sampler2D, binding 1 = dstImage storage image2D
-            VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(2, stack);
-            bindings.get(0)
-                    .binding(0)
-                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                    .descriptorCount(1)
-                    .stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
-            bindings.get(1)
-                    .binding(1)
-                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                    .descriptorCount(1)
-                    .stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
-            VkDescriptorSetLayoutCreateInfo dslCi = VkDescriptorSetLayoutCreateInfo.calloc(stack)
-                    .sType(VK10.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
-                    .pBindings(bindings);
-            LongBuffer pDsl = stack.mallocLong(1);
-            checkVk(VK10.vkCreateDescriptorSetLayout(device, dslCi, null, pDsl), "vkCreateDescriptorSetLayout");
-            descriptorSetLayout = pDsl.get(0);
+            // 1. Fast path layout: 0=UBO, 1=worldColor(sampler), 2=overlayColor(sampler), 3=finalOut(storage)
+            fastDsl = createDsl(stack, new int[]{
+                    VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            });
+            fastPipeLayout = createPipeLayout(stack, fastDsl, 0);
 
-            // Pipeline layout with 96-byte push constants
-            VkPushConstantRange.Buffer pcRange = VkPushConstantRange.calloc(1, stack);
-            pcRange.get(0)
-                    .stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT)
-                    .offset(0)
-                    .size(PUSH_CONSTANT_BYTES);
-            VkPipelineLayoutCreateInfo plCi = VkPipelineLayoutCreateInfo.calloc(stack)
-                    .sType(VK10.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
-                    .pSetLayouts(stack.longs(descriptorSetLayout))
-                    .pPushConstantRanges(pcRange);
-            LongBuffer pPl = stack.mallocLong(1);
-            checkVk(VK10.vkCreatePipelineLayout(device, plCi, null, pPl), "vkCreatePipelineLayout");
-            pipelineLayout = pPl.get(0);
+            // 2. Splat layout: 0=UBO, 1=srcDepth(sampler), 2=dstDepthMin(storage) + 16B push constants
+            splatDsl = createDsl(stack, new int[]{
+                    VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            });
+            splatPipeLayout = createPipeLayout(stack, splatDsl, PUSH_16_BYTES);
 
-            // Compile 3DoF shader & create pipeline
-            shaderDiskPath = shaderCompiler.ensureDiskShader(SHADER_3DOF_FILE);
-            shaderLastModified = shaderCompiler.getLastModifiedMillis(shaderDiskPath);
-            if (!buildOrReloadComputePipeline()) {
-                throw new IllegalStateException("Initial 3DoF compute shader compilation failed");
+            // 3. Resolve layout: 0=UBO, 1..4=samplers, 5..8=storage images
+            resolveDsl = createDsl(stack, new int[]{
+                    VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            });
+            resolvePipeLayout = createPipeLayout(stack, resolveDsl, 0);
+
+            // 4. Pull layout: 0=srcColor(sampler), 1=srcDepth(sampler), 2=dstColor(storage), 3=dstDepth(storage) + 16B push
+            pullDsl = createDsl(stack, new int[]{
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            });
+            pullPipeLayout = createPipeLayout(stack, pullDsl, PUSH_16_BYTES);
+
+            // 5. Push/Composite layout: 0=coarseColor(sampler), 1=overlayColor(sampler), 2=finePyr(storage), 3=fullWarp(storage), 4=finalOut(storage) + 16B push
+            pushDsl = createDsl(stack, new int[]{
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            });
+            pushPipeLayout = createPipeLayout(stack, pushDsl, PUSH_16_BYTES);
+
+            // Compile all 5 shaders & extract to disk with version sync
+            for (int i = 0; i < shaderNames.length; i++) {
+                shaderDiskPaths[i] = shaderCompiler.ensureDiskShader(shaderNames[i]);
+                shaderLastMod[i] = shaderCompiler.getLastModifiedMillis(shaderDiskPaths[i]);
+                if (!compileAndBuildPipeline(i)) {
+                    throw new IllegalStateException("Initial compute shader compilation failed: " + shaderNames[i]);
+                }
             }
 
-            // Descriptor pool & single dynamic descriptor set
-            VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(2, stack);
-            poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1);
-            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1);
+            // Descriptor pool for all 14 sets
+            VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(3, stack);
+            poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(8);
+            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(32);
+            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(40);
             VkDescriptorPoolCreateInfo dpCi = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
-                    .maxSets(1)
+                    .maxSets(16)
                     .pPoolSizes(poolSizes);
             LongBuffer pDp = stack.mallocLong(1);
             checkVk(VK10.vkCreateDescriptorPool(device, dpCi, null, pDp), "vkCreateDescriptorPool");
             descriptorPool = pDp.get(0);
 
-            VkDescriptorSetAllocateInfo dsAi = VkDescriptorSetAllocateInfo.calloc(stack)
-                    .sType(VK10.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
-                    .descriptorPool(descriptorPool)
-                    .pSetLayouts(stack.longs(descriptorSetLayout));
-            LongBuffer pDs = stack.mallocLong(1);
-            checkVk(VK10.vkAllocateDescriptorSets(device, dsAi, pDs), "vkAllocateDescriptorSets");
-            descriptorSet = pDs.get(0);
+            fastDs = allocDescriptorSet(stack, fastDsl);
+            splatCurDs = allocDescriptorSet(stack, splatDsl);
+            splatHistDs = allocDescriptorSet(stack, splatDsl);
+            resolveDs = allocDescriptorSet(stack, resolveDsl);
+            for (int i = 0; i < PYR_LEVELS; i++) {
+                pullDs[i] = allocDescriptorSet(stack, pullDsl);
+            }
+            for (int i = 0; i < PYR_LEVELS - 1; i++) {
+                pushDs[i] = allocDescriptorSet(stack, pushDsl);
+            }
+            finalCompositeDs = allocDescriptorSet(stack, pushDsl);
 
-            // Command pool & reusable command buffer on computeQueueFamily
+            // Bind static UBO binding 0 on sets that read WarpUniforms
+            bindStaticUbo(stack, fastDs);
+            bindStaticUbo(stack, splatCurDs);
+            bindStaticUbo(stack, splatHistDs);
+            bindStaticUbo(stack, resolveDs);
+
+            // Command pool & buffer
             VkCommandPoolCreateInfo cpCi = VkCommandPoolCreateInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
                     .flags(VK10.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
@@ -769,15 +779,137 @@ public final class VulkanWarpRenderer {
             LongBuffer pFence = stack.mallocLong(1);
             checkVk(VK10.vkCreateFence(device, fenceCi, null, pFence), "vkCreateFence");
             inFlightFence = pFence.get(0);
+
+            // GPU Timestamp Query Pool (2 queries: start & end of GPU compute+blit)
+            if (timestampsSupported) {
+                VkQueryPoolCreateInfo qpCi = VkQueryPoolCreateInfo.calloc(stack)
+                        .sType(VK10.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
+                        .queryType(VK10.VK_QUERY_TYPE_TIMESTAMP)
+                        .queryCount(2);
+                LongBuffer pQp = stack.mallocLong(1);
+                if (VK10.vkCreateQueryPool(device, qpCi, null, pQp) == VK10.VK_SUCCESS) {
+                    timestampQueryPool = pQp.get(0);
+                }
+            }
         }
     }
 
-    private boolean buildOrReloadComputePipeline() {
-        String src = shaderCompiler.loadShaderSource(SHADER_3DOF_FILE);
-        ByteBuffer spirv = shaderCompiler.compileCompute(SHADER_3DOF_FILE, src);
-        if (spirv == null) {
-            return false;
+    private long createSampler(MemoryStack stack, int filter) {
+        VkSamplerCreateInfo sampCi = VkSamplerCreateInfo.calloc(stack)
+                .sType(VK10.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
+                .magFilter(filter)
+                .minFilter(filter)
+                .mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
+                .addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                .addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                .addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        LongBuffer pSamp = stack.mallocLong(1);
+        checkVk(VK10.vkCreateSampler(device, sampCi, null, pSamp), "vkCreateSampler");
+        return pSamp.get(0);
+    }
+
+    private void createMappedUbo(MemoryStack stack) {
+        VkBufferCreateInfo bCi = VkBufferCreateInfo.calloc(stack)
+                .sType(VK10.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
+                .size(UBO_SIZE_BYTES)
+                .usage(VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+                .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
+        LongBuffer pBuf = stack.mallocLong(1);
+        checkVk(VK10.vkCreateBuffer(device, bCi, null, pBuf), "vkCreateBuffer(UBO)");
+        uboBuffer = pBuf.get(0);
+
+        VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
+        VK10.vkGetBufferMemoryRequirements(device, uboBuffer, req);
+        int memType = findMemoryType(stack, req.memoryTypeBits(),
+                VK10.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK10.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo ai = VkMemoryAllocateInfo.calloc(stack)
+                .sType(VK10.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+                .allocationSize(req.size())
+                .memoryTypeIndex(memType);
+        LongBuffer pMem = stack.mallocLong(1);
+        checkVk(VK10.vkAllocateMemory(device, ai, null, pMem), "vkAllocateMemory(UBO)");
+        uboMemory = pMem.get(0);
+        checkVk(VK10.vkBindBufferMemory(device, uboBuffer, uboMemory, 0L), "vkBindBufferMemory(UBO)");
+
+        PointerBuffer pMapped = stack.mallocPointer(1);
+        checkVk(VK10.vkMapMemory(device, uboMemory, 0L, UBO_SIZE_BYTES, 0, pMapped), "vkMapMemory(UBO)");
+        uboMappedAddr = pMapped.get(0);
+    }
+
+    private long createDsl(MemoryStack stack, int[] bindingTypes) {
+        VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(bindingTypes.length, stack);
+        for (int i = 0; i < bindingTypes.length; i++) {
+            bindings.get(i)
+                    .binding(i)
+                    .descriptorType(bindingTypes[i])
+                    .descriptorCount(1)
+                    .stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
         }
+        VkDescriptorSetLayoutCreateInfo dslCi = VkDescriptorSetLayoutCreateInfo.calloc(stack)
+                .sType(VK10.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+                .pBindings(bindings);
+        LongBuffer pDsl = stack.mallocLong(1);
+        checkVk(VK10.vkCreateDescriptorSetLayout(device, dslCi, null, pDsl), "vkCreateDescriptorSetLayout");
+        return pDsl.get(0);
+    }
+
+    private long createPipeLayout(MemoryStack stack, long dsl, int pushBytes) {
+        VkPushConstantRange.Buffer pcRange = null;
+        if (pushBytes > 0) {
+            pcRange = VkPushConstantRange.calloc(1, stack);
+            pcRange.get(0)
+                    .stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT)
+                    .offset(0)
+                    .size(pushBytes);
+        }
+        VkPipelineLayoutCreateInfo plCi = VkPipelineLayoutCreateInfo.calloc(stack)
+                .sType(VK10.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+                .pSetLayouts(stack.longs(dsl))
+                .pPushConstantRanges(pcRange);
+        LongBuffer pPl = stack.mallocLong(1);
+        checkVk(VK10.vkCreatePipelineLayout(device, plCi, null, pPl), "vkCreatePipelineLayout");
+        return pPl.get(0);
+    }
+
+    private long allocDescriptorSet(MemoryStack stack, long dsl) {
+        VkDescriptorSetAllocateInfo ai = VkDescriptorSetAllocateInfo.calloc(stack)
+                .sType(VK10.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
+                .descriptorPool(descriptorPool)
+                .pSetLayouts(stack.longs(dsl));
+        LongBuffer pDs = stack.mallocLong(1);
+        checkVk(VK10.vkAllocateDescriptorSets(device, ai, pDs), "vkAllocateDescriptorSets");
+        return pDs.get(0);
+    }
+
+    private void bindStaticUbo(MemoryStack stack, long ds) {
+        VkDescriptorBufferInfo.Buffer bi = VkDescriptorBufferInfo.calloc(1, stack);
+        bi.get(0).buffer(uboBuffer).offset(0L).range(UBO_SIZE_BYTES);
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.calloc(1, stack);
+        w.get(0)
+                .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                .dstSet(ds)
+                .dstBinding(0)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                .descriptorCount(1)
+                .pBufferInfo(bi);
+        VK10.vkUpdateDescriptorSets(device, w, null);
+    }
+
+    private boolean compileAndBuildPipeline(int shaderIdx) {
+        String name = shaderNames[shaderIdx];
+        long layout = switch (shaderIdx) {
+            case 0 -> fastPipeLayout;
+            case 1 -> splatPipeLayout;
+            case 2 -> resolvePipeLayout;
+            case 3 -> pullPipeLayout;
+            case 4 -> pushPipeLayout;
+            default -> throw new IllegalArgumentException();
+        };
+
+        String src = shaderCompiler.loadShaderSource(name);
+        ByteBuffer spirv = shaderCompiler.compileCompute(name, src);
+        if (spirv == null) return false;
+
         long shaderMod = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkShaderModuleCreateInfo smCi = VkShaderModuleCreateInfo.calloc(stack)
@@ -796,60 +928,71 @@ public final class VulkanWarpRenderer {
             cpCi.get(0)
                     .sType(VK10.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
                     .stage(stageCi)
-                    .layout(pipelineLayout);
+                    .layout(layout);
             LongBuffer pPipe = stack.mallocLong(1);
             checkVk(VK10.vkCreateComputePipelines(device, VK10.VK_NULL_HANDLE, cpCi, null, pPipe),
-                    "vkCreateComputePipelines");
+                    "vkCreateComputePipelines(" + name + ")");
             long newPipe = pPipe.get(0);
 
-            if (computePipeline != 0L) {
+            long oldPipe = switch (shaderIdx) {
+                case 0 -> fastPipeline;
+                case 1 -> splatPipeline;
+                case 2 -> resolvePipeline;
+                case 3 -> pullPipeline;
+                case 4 -> pushPipeline;
+                default -> 0L;
+            };
+            if (oldPipe != 0L) {
                 VK10.vkDeviceWaitIdle(device);
-                VK10.vkDestroyPipeline(device, computePipeline, null);
-                log.info("[AsyncWarp][Shader] Hot-reloaded {} compute pipeline cleanly!", SHADER_3DOF_FILE);
+                VK10.vkDestroyPipeline(device, oldPipe, null);
+                log.info("[AsyncWarp][Shader] Hot-reloaded {} cleanly!", name);
             }
-            computePipeline = newPipe;
+            switch (shaderIdx) {
+                case 0 -> fastPipeline = newPipe;
+                case 1 -> splatPipeline = newPipe;
+                case 2 -> resolvePipeline = newPipe;
+                case 3 -> pullPipeline = newPipe;
+                case 4 -> pushPipeline = newPipe;
+            }
             return true;
         } finally {
-            if (shaderMod != 0L) {
-                VK10.vkDestroyShaderModule(device, shaderMod, null);
-            }
+            if (shaderMod != 0L) VK10.vkDestroyShaderModule(device, shaderMod, null);
             MemoryUtil.memFree(spirv);
         }
     }
 
+    // =========================================================================
+    // Swapchain & Intermediate 6DoF Images
+    // =========================================================================
+
     private boolean recreateSwapchain() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkSurfaceCapabilitiesKHR caps = VkSurfaceCapabilitiesKHR.malloc(stack);
-            int capRes = KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, caps);
-            if (capRes != VK10.VK_SUCCESS) {
+            if (KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, caps) != VK10.VK_SUCCESS) {
                 return false;
             }
             int w = caps.currentExtent().width();
             int h = caps.currentExtent().height();
             if (w == 0 || h == 0 || w == 0xFFFFFFFF || h == 0xFFFFFFFF) {
-                // Window minimized or invisible
                 return false;
             }
 
             VK10.vkDeviceWaitIdle(device);
-            destroySwapchainOnly();
+            destroySwapchainAndWorkImages();
 
             int targetFps = AsyncWarpConfig.get().getTargetWarpFps();
             int chosenPresentMode = pickPresentMode(stack, targetFps);
             this.activePresentMode = chosenPresentMode;
             this.lastConfiguredTargetFps = targetFps;
 
-            int minImages = Math.max(3, caps.minImageCount());
+            // Request 4 swapchain images in MAILBOX mode to eliminate DWM cross-adapter starvation on CMP 40HX!
+            int desiredImages = (chosenPresentMode == KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR) ? 4 : 3;
+            int minImages = Math.max(desiredImages, caps.minImageCount());
             if (caps.maxImageCount() > 0 && minImages > caps.maxImageCount()) {
                 minImages = caps.maxImageCount();
             }
 
             int usage = VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            if (directSwapchainStorage) {
-                usage |= VK10.VK_IMAGE_USAGE_STORAGE_BIT;
-            }
-
-            boolean concurrent = (computeQueueFamily != presentQueueFamily);
             VkSwapchainCreateInfoKHR scCi = VkSwapchainCreateInfoKHR.calloc(stack)
                     .sType(KHRSwapchain.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
                     .surface(surface)
@@ -858,19 +1001,13 @@ public final class VulkanWarpRenderer {
                     .imageColorSpace(swapchainColorSpace)
                     .imageArrayLayers(1)
                     .imageUsage(usage)
+                    .imageSharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE)
                     .preTransform(caps.currentTransform())
                     .compositeAlpha(KHRSurface.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                     .presentMode(chosenPresentMode)
                     .clipped(true)
                     .oldSwapchain(VK10.VK_NULL_HANDLE);
             scCi.imageExtent().set(w, h);
-
-            if (concurrent) {
-                scCi.imageSharingMode(VK10.VK_SHARING_MODE_CONCURRENT)
-                        .pQueueFamilyIndices(stack.ints(presentQueueFamily, computeQueueFamily));
-            } else {
-                scCi.imageSharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
-            }
 
             LongBuffer pSc = stack.mallocLong(1);
             checkVk(KHRSwapchain.vkCreateSwapchainKHR(device, scCi, null, pSc), "vkCreateSwapchainKHR");
@@ -880,95 +1017,138 @@ public final class VulkanWarpRenderer {
             this.lastPresentId = 0L;
 
             IntBuffer imgCount = stack.mallocInt(1);
-            checkVk(KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, imgCount, null),
-                    "vkGetSwapchainImagesKHR(count)");
+            checkVk(KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, imgCount, null), "vkGetSwapchainImagesKHR(count)");
             int n = imgCount.get(0);
             LongBuffer pImgs = stack.mallocLong(n);
-            checkVk(KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, imgCount, pImgs),
-                    "vkGetSwapchainImagesKHR(list)");
+            checkVk(KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, imgCount, pImgs), "vkGetSwapchainImagesKHR(list)");
 
             this.swapchainImages = new long[n];
             this.swapchainViews = new long[n];
             for (int i = 0; i < n; i++) {
                 swapchainImages[i] = pImgs.get(i);
-                VkImageViewCreateInfo ivCi = VkImageViewCreateInfo.calloc(stack)
-                        .sType(VK10.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO)
-                        .image(swapchainImages[i])
-                        .viewType(VK10.VK_IMAGE_VIEW_TYPE_2D)
-                        .format(swapchainFormat);
-                ivCi.subresourceRange()
-                        .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-                        .baseMipLevel(0)
-                        .levelCount(1)
-                        .baseArrayLayer(0)
-                        .layerCount(1);
-                LongBuffer pView = stack.mallocLong(1);
-                checkVk(VK10.vkCreateImageView(device, ivCi, null, pView), "vkCreateImageView(swapchain)");
-                swapchainViews[i] = pView.get(0);
+                swapchainViews[i] = createImageView(stack, swapchainImages[i], swapchainFormat, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
             }
 
-            if (!directSwapchainStorage) {
-                createFallbackOutputImage(stack, w, h);
-            }
+            createWorkImagesAndStaticDescriptors(stack, w, h);
 
-            log.info("[AsyncWarp][VK] Swapchain ready: {}x{}, {} images, format={}, mode={}, directStorage={}",
-                    w, h, n, swapchainFormat, presentModeName(chosenPresentMode), directSwapchainStorage);
+            log.info("[AsyncWarp][VK] Swapchain ready: {}x{}, {} images, format={}, mode={}",
+                    w, h, n, swapchainFormat, presentModeName(chosenPresentMode));
             return true;
         }
     }
 
-    private void createFallbackOutputImage(MemoryStack stack, int w, int h) {
+    private void createWorkImagesAndStaticDescriptors(MemoryStack stack, int w, int h) {
+        int halfW = Math.max(1, (w + 1) / 2);
+        int halfH = Math.max(1, (h + 1) / 2);
+
+        createGpuImage(stack, finalOutImg, w, h, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        createGpuImage(stack, curDepthMinImg, w, h, VK10.VK_FORMAT_R32_UINT,
+                VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        createGpuImage(stack, histDepthMinImg, halfW, halfH, VK10.VK_FORMAT_R32_UINT,
+                VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        createGpuImage(stack, warpColorImg, w, h, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT);
+        createGpuImage(stack, warpDepthImg, w, h, VK10.VK_FORMAT_R32_SFLOAT,
+                VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT);
+
+        int pw = w;
+        int ph = h;
+        for (int i = 0; i < PYR_LEVELS; i++) {
+            pw = Math.max(1, (pw + 1) / 2);
+            ph = Math.max(1, (ph + 1) / 2);
+            createGpuImage(stack, pyrColor[i], pw, ph, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                    VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT);
+            createGpuImage(stack, pyrDepth[i], pw, ph, VK10.VK_FORMAT_R32_SFLOAT,
+                    VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+
+        // Static bindings for fastDs[3], splatCurDs[2], splatHistDs[2], resolveDs[5..8]
+        writeStorageImage(stack, fastDs, 3, finalOutImg.view);
+        writeStorageImage(stack, splatCurDs, 2, curDepthMinImg.view);
+        writeStorageImage(stack, splatHistDs, 2, histDepthMinImg.view);
+        writeStorageImage(stack, resolveDs, 5, curDepthMinImg.view);
+        writeStorageImage(stack, resolveDs, 6, histDepthMinImg.view);
+        writeStorageImage(stack, resolveDs, 7, warpColorImg.view);
+        writeStorageImage(stack, resolveDs, 8, warpDepthImg.view);
+
+        // Static bindings for 5 Pull pyramid descriptor sets
+        for (int i = 0; i < PYR_LEVELS; i++) {
+            long srcColorView = (i == 0) ? warpColorImg.view : pyrColor[i - 1].view;
+            long srcDepthView = (i == 0) ? warpDepthImg.view : pyrDepth[i - 1].view;
+            writeCombinedSampler(stack, pullDs[i], 0, nearestSampler, srcColorView, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            writeCombinedSampler(stack, pullDs[i], 1, nearestSampler, srcDepthView, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            writeStorageImage(stack, pullDs[i], 2, pyrColor[i].view);
+            writeStorageImage(stack, pullDs[i], 3, pyrDepth[i].view);
+        }
+
+        // Static bindings for 4 Intermediate Push pyramid descriptor sets (lvl 3 -> 2 -> 1 -> 0)
+        // Binding 0=coarseColor(linear), 1=dummy overlay (unused in mode 0), 2=finePyr, 3=warpColor(unused), 4=finalOut(unused)
+        for (int i = 0; i < PYR_LEVELS - 1; i++) {
+            writeCombinedSampler(stack, pushDs[i], 0, linearSampler, pyrColor[i + 1].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            writeCombinedSampler(stack, pushDs[i], 1, nearestSampler, warpColorImg.view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            writeStorageImage(stack, pushDs[i], 2, pyrColor[i].view);
+            writeStorageImage(stack, pushDs[i], 3, warpColorImg.view);
+            writeStorageImage(stack, pushDs[i], 4, finalOutImg.view);
+        }
+
+        // Static bindings for Final Composite descriptor set (overlay binding 1 updated per frame)
+        writeCombinedSampler(stack, finalCompositeDs, 0, linearSampler, pyrColor[0].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        writeStorageImage(stack, finalCompositeDs, 2, pyrColor[PYR_LEVELS - 1].view);
+        writeStorageImage(stack, finalCompositeDs, 3, warpColorImg.view);
+        writeStorageImage(stack, finalCompositeDs, 4, finalOutImg.view);
+    }
+
+    private void createGpuImage(MemoryStack stack, GpuImage out, int w, int h, int format, int usage) {
         VkImageCreateInfo imgCi = VkImageCreateInfo.calloc(stack)
                 .sType(VK10.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
                 .imageType(VK10.VK_IMAGE_TYPE_2D)
-                .format(VK10.VK_FORMAT_R8G8B8A8_UNORM)
+                .format(format)
                 .mipLevels(1)
                 .arrayLayers(1)
                 .samples(VK10.VK_SAMPLE_COUNT_1_BIT)
                 .tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-                .usage(VK10.VK_IMAGE_USAGE_STORAGE_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                .usage(usage)
                 .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE)
                 .initialLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED);
         imgCi.extent().set(w, h, 1);
+
         LongBuffer pImg = stack.mallocLong(1);
-        checkVk(VK10.vkCreateImage(device, imgCi, null, pImg), "vkCreateImage(fallback)");
-        fallbackOutImage = pImg.get(0);
+        checkVk(VK10.vkCreateImage(device, imgCi, null, pImg), "vkCreateImage(work)");
+        out.image = pImg.get(0);
 
         VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
-        VK10.vkGetImageMemoryRequirements(device, fallbackOutImage, req);
-        VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.malloc(stack);
-        VK10.vkGetPhysicalDeviceMemoryProperties(physicalDevice, memProps);
-        int memType = -1;
-        for (int i = 0; i < memProps.memoryTypeCount(); i++) {
-            if ((req.memoryTypeBits() & (1 << i)) != 0
-                    && (memProps.memoryTypes(i).propertyFlags() & VK10.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
-                memType = i;
-                break;
-            }
-        }
+        VK10.vkGetImageMemoryRequirements(device, out.image, req);
+        int memType = findMemoryType(stack, req.memoryTypeBits(), VK10.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VkMemoryAllocateInfo ai = VkMemoryAllocateInfo.calloc(stack)
                 .sType(VK10.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                 .allocationSize(req.size())
                 .memoryTypeIndex(memType);
         LongBuffer pMem = stack.mallocLong(1);
-        checkVk(VK10.vkAllocateMemory(device, ai, null, pMem), "vkAllocateMemory(fallback)");
-        fallbackOutMemory = pMem.get(0);
-        checkVk(VK10.vkBindImageMemory(device, fallbackOutImage, fallbackOutMemory, 0L), "vkBindImageMemory(fallback)");
+        checkVk(VK10.vkAllocateMemory(device, ai, null, pMem), "vkAllocateMemory(work)");
+        out.memory = pMem.get(0);
+        checkVk(VK10.vkBindImageMemory(device, out.image, out.memory, 0L), "vkBindImageMemory(work)");
 
+        out.view = createImageView(stack, out.image, format, VK10.VK_IMAGE_ASPECT_COLOR_BIT);
+        out.width = w;
+        out.height = h;
+    }
+
+    private long createImageView(MemoryStack stack, long image, int format, int aspect) {
         VkImageViewCreateInfo ivCi = VkImageViewCreateInfo.calloc(stack)
                 .sType(VK10.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO)
-                .image(fallbackOutImage)
+                .image(image)
                 .viewType(VK10.VK_IMAGE_VIEW_TYPE_2D)
-                .format(VK10.VK_FORMAT_R8G8B8A8_UNORM);
+                .format(format);
         ivCi.subresourceRange()
-                .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                .aspectMask(aspect)
                 .baseMipLevel(0)
                 .levelCount(1)
                 .baseArrayLayer(0)
                 .layerCount(1);
         LongBuffer pView = stack.mallocLong(1);
-        checkVk(VK10.vkCreateImageView(device, ivCi, null, pView), "vkCreateImageView(fallback)");
-        fallbackOutView = pView.get(0);
+        checkVk(VK10.vkCreateImageView(device, ivCi, null, pView), "vkCreateImageView");
+        return pView.get(0);
     }
 
     private int pickPresentMode(MemoryStack stack, int targetFps) {
@@ -979,312 +1159,415 @@ public final class VulkanWarpRenderer {
         checkVk(KHRSurface.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, cnt, modes),
                 "vkGetPhysicalDeviceSurfacePresentModesKHR(list)");
 
-        StringBuilder modeList = new StringBuilder();
         boolean hasMailbox = false;
         boolean hasImmediate = false;
         for (int i = 0; i < modes.capacity(); i++) {
             int m = modes.get(i);
-            if (i > 0) modeList.append(',');
-            modeList.append(presentModeName(m));
             if (m == KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR) hasMailbox = true;
             if (m == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR) hasImmediate = true;
         }
-        log.info("[AsyncWarp][VK] Surface supported present modes: [{}]", modeList);
-
-        // targetFps == -1 => explicit VSync FIFO+PresentWait
-        // targetFps == 0  => Auto monitor Hz (prefer MAILBOX paced to monitor Hz so 2560x1440 never halves to 82.5Hz!)
-        // targetFps > 0   => Custom 1..1000 FPS (prefer MAILBOX -> IMMEDIATE -> FIFO)
-        if (targetFps < 0) {
-            return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
-        }
+        if (targetFps < 0) return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
         if (hasMailbox) return KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR;
         if (targetFps > 0 && hasImmediate) return KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
         return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
     }
 
+    // =========================================================================
+    // Main 165Hz Presentation & Reprojection Loop
+    // =========================================================================
+
     private void renderLoop() {
         AsyncWarpConfig cfg = AsyncWarpConfig.get();
+
         Quaternionf qCur = new Quaternionf();
-        Quaternionf qDelta = new Quaternionf();
-        Matrix3f rotCurToSrc = new Matrix3f();
+        Quaternionf qTmp = new Quaternionf();
+        Quaternionf qInv = new Quaternionf();
+        Vector3f vTmp = new Vector3f();
+        Matrix4f srcToCur = new Matrix4f();
+        Matrix4f curToSrc = new Matrix4f();
+        Matrix4f histToCur = new Matrix4f();
+        Matrix4f curToHist = new Matrix4f();
+        Matrix4f identityMat = new Matrix4f().identity();
+
         float[] yawPitchDelta = new float[2];
-        ByteBuffer pushBuf = MemoryUtil.memAlloc(PUSH_CONSTANT_BYTES);
-        FloatBuffer pushFloats = pushBuf.asFloatBuffer();
+        double[] liveCamPos = new double[3];
+        SharedFrameSlot[] slotPair = new SharedFrameSlot[2];
+        FloatBuffer uboFloats = MemoryUtil.memFloatBuffer(uboMappedAddr, UBO_SIZE_BYTES / 4);
 
         long fpsWindowStart = System.nanoTime();
         long fpsWindowFrames = 0L;
         long lastFrameEndNanos = System.nanoTime();
         long nextCustomPacingNanos = System.nanoTime();
 
-        try {
-            while (running.get()) {
-                if (!cfg.isEnabled() || !overlayVisible.get() || !mailbox.hasPublishedFrame()) {
+        while (running.get()) {
+            if (!cfg.isEnabled() || !overlayVisible.get() || !mailbox.hasPublishedFrame()) {
+                presentingLive = false;
+                lastPresentId = 0L;
+                sleepMillis(5);
+                lastFrameEndNanos = System.nanoTime();
+                nextCustomPacingNanos = lastFrameEndNanos;
+                continue;
+            }
+
+            // 2Hz shader hot-reload check across all 5 shaders
+            long nowNs = System.nanoTime();
+            if (cfg.isShaderHotReload() && nowNs - lastShaderPollNanos > 500_000_000L) {
+                lastShaderPollNanos = nowNs;
+                for (int i = 0; i < shaderNames.length; i++) {
+                    long mod = shaderCompiler.getLastModifiedMillis(shaderDiskPaths[i]);
+                    if (mod != 0L && mod != shaderLastMod[i]) {
+                        shaderLastMod[i] = mod;
+                        compileAndBuildPipeline(i);
+                    }
+                }
+            }
+
+            int reqGen = requestedSwapchainGen.get();
+            if (swapchain == 0L || reqGen != appliedSwapchainGen || cfg.getTargetWarpFps() != lastConfiguredTargetFps) {
+                if (!recreateSwapchain()) {
                     presentingLive = false;
-                    lastPresentId = 0L;
-                    sleepMillis(5);
-                    lastFrameEndNanos = System.nanoTime();
-                    nextCustomPacingNanos = lastFrameEndNanos;
+                    sleepMillis(16);
                     continue;
                 }
-
-                // Hot-reload shader check at 2Hz
-                long nowNs = System.nanoTime();
-                if (cfg.isShaderHotReload() && nowNs - lastShaderPollNanos > 500_000_000L) {
-                    lastShaderPollNanos = nowNs;
-                    long mod = shaderCompiler.getLastModifiedMillis(shaderDiskPath);
-                    if (mod != 0L && mod != shaderLastModified) {
-                        shaderLastModified = mod;
-                        buildOrReloadComputePipeline();
-                    }
-                }
-
-                // Recreate swapchain on first visible frame, resize, or target FPS mode toggle
-                int reqGen = requestedSwapchainGen.get();
-                if (swapchain == 0L || reqGen != appliedSwapchainGen || cfg.getTargetWarpFps() != lastConfiguredTargetFps) {
-                    if (!recreateSwapchain()) {
-                        presentingLive = false;
-                        sleepMillis(16);
-                        continue;
-                    }
-                    appliedSwapchainGen = reqGen;
-                    nextCustomPacingNanos = System.nanoTime();
-                }
-
-                // 1. Frame pacing BEFORE sampling freshest mouse input (late-latch!)
-                paceBeforeWarp(cfg, nextCustomPacingNanos);
-                int effectiveTargetFps = resolveEffectivePacingFps(cfg);
-                if (effectiveTargetFps > 0) {
-                    long periodNs = Math.round(1_000_000_000.0 / effectiveTargetFps);
-                    long tNow = System.nanoTime();
-                    nextCustomPacingNanos = Math.max(tNow, nextCustomPacingNanos + periodNs);
-                }
-
-                // 2. Acquire next swapchain image
-                int imgIdx;
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    IntBuffer pImgIdx = stack.mallocInt(1);
-                    int acqRes = KHRSwapchain.vkAcquireNextImageKHR(
-                            device, swapchain, 100_000_000L, imageAvailableSem, VK10.VK_NULL_HANDLE, pImgIdx);
-                    if (acqRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-                        markSwapchainDirty();
-                        continue;
-                    } else if (acqRes != VK10.VK_SUCCESS && acqRes != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-                        if (acqRes == VK10.VK_TIMEOUT) {
-                            continue;
-                        }
-                        log.warn("[AsyncWarp][VK] vkAcquireNextImageKHR returned {}", acqRes);
-                        markSwapchainDirty();
-                        continue;
-                    }
-                    imgIdx = pImgIdx.get(0);
-                }
-
-                // 3. Pin mailbox slot & drain ALL pending GL->VK semaphores atomically
-                mailbox.lockConsumerRead();
-                boolean submitted = false;
-                try {
-                    FrameMailbox.SlotSet set = mailbox.getActiveSetLocked();
-                    SharedFrameSlot slot = mailbox.acquireLatestForConsumerLocked(set);
-                    if (slot == null) {
-                        continue;
-                    }
-
-                    // 4. Late-latch freshest Raw Input mouse delta right before dispatch!
-                    FramePose pose = slot.pose;
-                    boolean doWarp = pose.warpEligible
-                            && cfg.getReprojectionMode() == AsyncWarpConfig.ReprojectionMode.DOF_3
-                            && rawInput.isClaimed();
-
-                    float dYaw = 0.0f;
-                    float dPitch = 0.0f;
-                    if (doWarp) {
-                        double pendingDx = rawInput.getRawTotalDx() - pose.mcTotalDxAtCapture;
-                        double pendingDy = rawInput.getRawTotalDy() - pose.mcTotalDyAtCapture;
-                        rawInput.computeAngleDeltaDeg(pendingDx, pendingDy, yawPitchDelta);
-                        dYaw = yawPitchDelta[0];
-                        dPitch = yawPitchDelta[1];
-                    }
-                    lastYawDeltaDeg = dYaw;
-                    lastPitchDeltaDeg = dPitch;
-
-                    boolean actuallyRotating = doWarp && (Math.abs(dYaw) > 1e-4f || Math.abs(dPitch) > 1e-4f);
-                    if (actuallyRotating) {
-                        float curYaw = pose.yawDeg + dYaw;
-                        float curPitch = Math.max(-90.0f, Math.min(90.0f, pose.pitchDeg + dPitch));
-                        FramePose.buildMcCameraQuaternion(curYaw, curPitch, pose.rollDeg, qCur);
-                        // rotCurToSrc = q_src^-1 * q_cur
-                        pose.cameraRotation.conjugate(qDelta).mul(qCur);
-                        rotCurToSrc.set(qDelta);
-                    } else {
-                        rotCurToSrc.identity();
-                    }
-
-                    // Pack 96-byte push constants (column-major mat3 as 3 vec4s + dims + proj + flags)
-                    pushFloats.clear();
-                    pushFloats.put(rotCurToSrc.m00).put(rotCurToSrc.m01).put(rotCurToSrc.m02).put(0.0f);
-                    pushFloats.put(rotCurToSrc.m10).put(rotCurToSrc.m11).put(rotCurToSrc.m12).put(0.0f);
-                    pushFloats.put(rotCurToSrc.m20).put(rotCurToSrc.m21).put(rotCurToSrc.m22).put(0.0f);
-                    pushFloats.put((float) swapchainWidth).put((float) swapchainHeight)
-                            .put((float) slot.width).put((float) slot.height);
-                    float m00 = pose.projM00 != 0.0f ? pose.projM00 : 1.0f;
-                    float m11 = pose.projM11 != 0.0f ? pose.projM11 : 1.0f;
-                    pushFloats.put(m00).put(m11).put(1.0f / m00).put(1.0f / m11);
-                    pushFloats.put(actuallyRotating ? 1.0f : 0.0f).put(0.0f).put(0.0f).put(0.0f);
-                    pushFloats.flip();
-
-                    // Collect pending GL semaphores across the SlotSet (at most wait on ALL pending so none stay signaled)
-                    long[] waitSems = new long[1 + FrameMailbox.SLOT_COUNT];
-                    int[] waitStages = new int[1 + FrameMailbox.SLOT_COUNT];
-                    int waitCount = 0;
-                    waitSems[waitCount] = imageAvailableSem;
-                    waitStages[waitCount] = VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
-                    waitCount++;
-
-                    for (SharedFrameSlot s : set.slots) {
-                        if (s.glDoneSemPending.compareAndSet(true, false)) {
-                            waitSems[waitCount] = s.vkGlDoneSem;
-                            waitStages[waitCount] = VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-                            waitCount++;
-                        }
-                    }
-                    mailbox.clearPendingFlag();
-
-                    long tGpu0 = System.nanoTime();
-                    recordAndSubmitWarp(slot, imgIdx, pushBuf, waitSems, waitStages, waitCount);
-                    submitted = true;
-
-                    // Present to swapchain
-                    presentSwapchainImage(imgIdx);
-
-                    // Wait on the short compute fence (~0.15-0.3ms) BEFORE releasing mailbox readLock
-                    // so GPU has finished reading `slot` and we get exact compute execution telemetry!
-                    checkVk(VK10.vkWaitForFences(device, inFlightFence, true, 1_000_000_000L), "vkWaitForFences");
-                    double gpuMs = (System.nanoTime() - tGpu0) / 1_000_000.0;
-                    lastComputeMs = gpuMs;
-                    ewmaComputeMs = ewmaComputeMs == 0.0 ? gpuMs : (ewmaComputeMs * 0.9 + gpuMs * 0.1);
-
-                    presentingLive = true;
-                    totalWarpedFrames++;
-                    fpsWindowFrames++;
-
-                    long nowEnd = System.nanoTime();
-                    double dtMs = (nowEnd - lastFrameEndNanos) / 1_000_000.0;
-                    lastFrameEndNanos = nowEnd;
-                    lastFrameIntervalMs = dtMs;
-                    recordFrameInterval(dtMs);
-
-                    if (nowEnd - fpsWindowStart >= 1_000_000_000L) {
-                        double secs = (nowEnd - fpsWindowStart) / 1_000_000_000.0;
-                        warpFps = fpsWindowFrames / secs;
-                        fpsWindowFrames = 0L;
-                        fpsWindowStart = nowEnd;
-                    }
-                } finally {
-                    if (!submitted) {
-                        // In case we acquired an image before mailbox had a valid slot (rare resize race)
-                        markSwapchainDirty();
-                    }
-                    mailbox.unlockConsumerRead();
-                }
+                appliedSwapchainGen = reqGen;
+                nextCustomPacingNanos = System.nanoTime();
             }
-        } finally {
-            MemoryUtil.memFree(pushBuf);
+
+            // 1. Frame pacing BEFORE late-latch input & pose sampling
+            paceBeforeWarp(cfg, nextCustomPacingNanos);
+            int effectiveTargetFps = resolveEffectivePacingFps(cfg);
+            if (effectiveTargetFps > 0) {
+                long periodNs = Math.round(1_000_000_000.0 / effectiveTargetFps);
+                long tNow = System.nanoTime();
+                nextCustomPacingNanos = Math.max(tNow, nextCustomPacingNanos + periodNs);
+            }
+
+            // 2. Acquire swapchain image
+            int imgIdx;
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer pImgIdx = stack.mallocInt(1);
+                int acqRes = KHRSwapchain.vkAcquireNextImageKHR(
+                        device, swapchain, 100_000_000L, imageAvailableSem, VK10.VK_NULL_HANDLE, pImgIdx);
+                if (acqRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
+                    markSwapchainDirty();
+                    continue;
+                } else if (acqRes != VK10.VK_SUCCESS && acqRes != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+                    if (acqRes == VK10.VK_TIMEOUT) continue;
+                    log.warn("[AsyncWarp][VK] vkAcquireNextImageKHR returned {}", acqRes);
+                    markSwapchainDirty();
+                    continue;
+                }
+                imgIdx = pImgIdx.get(0);
+            }
+
+            // 3. Pin mailbox latest + history slots and execute reprojection
+            mailbox.lockConsumerRead();
+            boolean submitted = false;
+            try {
+                FrameMailbox.SlotSet set = mailbox.getActiveSetLocked();
+                if (!mailbox.acquireLatestAndHistoryLocked(set, slotPair)) {
+                    continue;
+                }
+                SharedFrameSlot curSlot = slotPair[0];
+                SharedFrameSlot histSlot = slotPair[1];
+                FramePose pose = curSlot.pose;
+
+                // 4. Late-latch freshest Raw Input rotation + intra-tick 6DoF camera position
+                AsyncWarpConfig.ReprojectionMode mode = cfg.getReprojectionMode();
+                boolean phase2AutoTest = Boolean.getBoolean("asyncwarp.phase2WorldTest") && pose.hasSeparateOverlay;
+                boolean allowWarp = (pose.warpEligible || phase2AutoTest)
+                        && pose.hasSeparateOverlay
+                        && mode != AsyncWarpConfig.ReprojectionMode.OFF_PASSTHROUGH
+                        && (rawInput.isClaimed() || phase2AutoTest);
+
+                float dYaw = 0.0f;
+                float dPitch = 0.0f;
+                if (allowWarp && rawInput.isClaimed()) {
+                    double pendingDx = rawInput.getRawTotalDx() - pose.mcTotalDxAtCapture;
+                    double pendingDy = rawInput.getRawTotalDy() - pose.mcTotalDyAtCapture;
+                    rawInput.computeAngleDeltaDeg(pendingDx, pendingDy, yawPitchDelta);
+                    dYaw = yawPitchDelta[0];
+                    dPitch = yawPitchDelta[1];
+                } else if (phase2AutoTest) {
+                    // Synthetic +6 deg yaw + 0.35 block right strafe to verify 6DoF + Overscan + Hole Fill + HUD
+                    dYaw = 6.0f;
+                    dPitch = -2.0f;
+                }
+                lastYawDeltaDeg = dYaw;
+                lastPitchDeltaDeg = dPitch;
+
+                double curPosX = pose.posX;
+                double curPosY = pose.posY;
+                double curPosZ = pose.posZ;
+                float posDeltaLen = 0.0f;
+                if (phase2AutoTest && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
+                    // Strafe 0.35 blocks to the camera's right in world space
+                    Vector3f rightWorld = new Vector3f(0.35f, 0.0f, 0.0f).rotate(pose.cameraRotation);
+                    curPosX = pose.posX + rightWorld.x;
+                    curPosY = pose.posY + rightWorld.y;
+                    curPosZ = pose.posZ + rightWorld.z;
+                    posDeltaLen = 0.35f;
+                } else if (allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
+                    CameraTrajectoryTracker.Snapshot snap = trajectory.getLatest();
+                    if (snap.valid && !snap.frozen && snap.continuityEpoch == pose.continuityEpoch) {
+                        snap.samplePosition(System.nanoTime(), liveCamPos);
+                        double dx = liveCamPos[0] - pose.posX;
+                        double dy = liveCamPos[1] - pose.posY;
+                        double dz = liveCamPos[2] - pose.posZ;
+                        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        if (dist > 4.0) {
+                            // Safety clamp against extreme lag spikes
+                            double s = 4.0 / dist;
+                            dx *= s;
+                            dy *= s;
+                            dz *= s;
+                            dist = 4.0;
+                        }
+                        curPosX = pose.posX + dx;
+                        curPosY = pose.posY + dy;
+                        curPosZ = pose.posZ + dz;
+                        posDeltaLen = (float) dist;
+                    }
+                }
+                lastPosDeltaLen = posDeltaLen;
+
+                boolean rotating = allowWarp && (Math.abs(dYaw) > 1e-4f || Math.abs(dPitch) > 1e-4f);
+                boolean translating = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
+                        && curSlot.hasDepth && posDeltaLen > 1e-4f;
+                boolean runFull6DoF = translating;
+
+                if (rotating || translating) {
+                    float curYaw = pose.yawDeg + dYaw;
+                    float curPitch = Math.max(-90.0f, Math.min(90.0f, pose.pitchDeg + dPitch));
+                    FramePose.buildMcCameraQuaternion(curYaw, curPitch, pose.rollDeg, qCur);
+                    buildRigidTransform(pose.cameraRotation, pose.posX, pose.posY, pose.posZ,
+                            qCur, curPosX, curPosY, curPosZ, srcToCur, qTmp, qInv, vTmp);
+                    buildRigidTransform(qCur, curPosX, curPosY, curPosZ,
+                            pose.cameraRotation, pose.posX, pose.posY, pose.posZ, curToSrc, qTmp, qInv, vTmp);
+                } else {
+                    qCur.set(pose.cameraRotation);
+                    srcToCur.identity();
+                    curToSrc.identity();
+                }
+
+                boolean useHistory = runFull6DoF && cfg.isHistoryBackfill() && histSlot != null && histSlot.hasDepth;
+                if (useHistory) {
+                    FramePose hPose = histSlot.pose;
+                    buildRigidTransform(hPose.cameraRotation, hPose.posX, hPose.posY, hPose.posZ,
+                            qCur, curPosX, curPosY, curPosZ, histToCur, qTmp, qInv, vTmp);
+                    buildRigidTransform(qCur, curPosX, curPosY, curPosZ,
+                            hPose.cameraRotation, hPose.posX, hPose.posY, hPose.posZ, curToHist, qTmp, qInv, vTmp);
+                } else {
+                    histToCur.identity();
+                    curToHist.identity();
+                }
+
+                // Write 704-byte persistently mapped WarpUniforms UBO
+                writeUbo(uboFloats, pose, histSlot != null ? histSlot.pose : null,
+                        srcToCur, curToSrc, histToCur, curToHist, identityMat,
+                        rotating || translating, useHistory, cfg.isPushPullHoleFill());
+
+                // Collect ALL pending GL->VK semaphores so none stay signaled
+                long[] waitSems = new long[1 + FrameMailbox.SLOT_COUNT];
+                int[] waitStages = new int[1 + FrameMailbox.SLOT_COUNT];
+                int waitCount = 0;
+                waitSems[waitCount] = imageAvailableSem;
+                waitStages[waitCount] = VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
+                waitCount++;
+                for (SharedFrameSlot s : set.slots) {
+                    if (s.glDoneSemPending.compareAndSet(true, false)) {
+                        waitSems[waitCount] = s.vkGlDoneSem;
+                        waitStages[waitCount] = VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                        waitCount++;
+                    }
+                }
+                mailbox.clearPendingFlag();
+
+                if (!pose.hasSeparateOverlay) {
+                    lastActivePathName = "MENU-1:1";
+                } else if (runFull6DoF) {
+                    lastActivePathName = useHistory ? "6DoF+HIST" : "6DoF";
+                } else if (rotating) {
+                    lastActivePathName = "3DoF-FAST";
+                } else {
+                    lastActivePathName = "WORLD-1:1";
+                }
+
+                long tGpu0 = System.nanoTime();
+                recordAndSubmitFrame(curSlot, useHistory ? histSlot : null, imgIdx,
+                        runFull6DoF, cfg.isPushPullHoleFill(),
+                        waitSems, waitStages, waitCount);
+                submitted = true;
+
+                presentSwapchainImage(imgIdx);
+
+                checkVk(VK10.vkWaitForFences(device, inFlightFence, true, 1_000_000_000L), "vkWaitForFences");
+                double wallWaitMs = (System.nanoTime() - tGpu0) / 1_000_000.0;
+                lastComputeMs = wallWaitMs;
+                ewmaComputeMs = ewmaComputeMs == 0.0 ? wallWaitMs : (ewmaComputeMs * 0.9 + wallWaitMs * 0.1);
+
+                // Read true hardware GPU execution time from timestamp query pool
+                if (timestampQueryPool != 0L) {
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        LongBuffer ts = stack.mallocLong(2);
+                        int qr = VK10.vkGetQueryPoolResults(device, timestampQueryPool, 0, 2, ts, 8L,
+                                VK10.VK_QUERY_RESULT_64_BIT);
+                        if (qr == VK10.VK_SUCCESS) {
+                            long ticks = ts.get(1) - ts.get(0);
+                            if (ticks >= 0L) {
+                                double trueGpuMs = (ticks * (double) timestampPeriodNs) / 1_000_000.0;
+                                ewmaGpuTimestampMs = ewmaGpuTimestampMs == 0.0
+                                        ? trueGpuMs
+                                        : (ewmaGpuTimestampMs * 0.9 + trueGpuMs * 0.1);
+                            }
+                        }
+                    }
+                }
+
+                presentingLive = true;
+                totalWarpedFrames++;
+                if (runFull6DoF) {
+                    phase2Test6DoFFrames++;
+                    if (debugDumpRequested.compareAndSet(true, false)) {
+                        dumpFinalOutImagePng();
+                    }
+                }
+                fpsWindowFrames++;
+
+                long nowEnd = System.nanoTime();
+                double dtMs = (nowEnd - lastFrameEndNanos) / 1_000_000.0;
+                lastFrameEndNanos = nowEnd;
+                recordFrameInterval(dtMs);
+
+                if (nowEnd - fpsWindowStart >= 1_000_000_000L) {
+                    double secs = (nowEnd - fpsWindowStart) / 1_000_000_000.0;
+                    warpFps = fpsWindowFrames / secs;
+                    fpsWindowFrames = 0L;
+                    fpsWindowStart = nowEnd;
+                }
+            } finally {
+                if (!submitted) {
+                    markSwapchainDirty();
+                }
+                mailbox.unlockConsumerRead();
+            }
         }
     }
 
-    private int resolveEffectivePacingFps(AsyncWarpConfig cfg) {
-        int configured = cfg.getTargetWarpFps();
-        if (configured > 0) return configured;
-        if (configured == 0 && activePresentMode != KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
-            // Auto-pace MAILBOX to monitor refresh rate (e.g. 165Hz) for locked refresh without half-rate FIFO stalls
-            return Math.max(60, monitorRefreshHz.get());
-        }
-        return 0; // FIFO hardware VSync pacing
+    /**
+     * Builds rigid 4x4 transform mapping view-space of `from` -> view-space of `to`:
+     *   pTo = (qTo^-1 * qFrom) * pFrom + qTo^-1 * (posFrom - posTo)
+     */
+    private static void buildRigidTransform(
+            Quaternionf qFrom, double fromX, double fromY, double fromZ,
+            Quaternionf qTo, double toX, double toY, double toZ,
+            Matrix4f dest, Quaternionf qRel, Quaternionf qToInv, Vector3f tVec
+    ) {
+        qTo.conjugate(qToInv);
+        qToInv.mul(qFrom, qRel);
+        tVec.set((float) (fromX - toX), (float) (fromY - toY), (float) (fromZ - toZ));
+        qToInv.transform(tVec);
+        // T * R maps p -> R*p + t
+        dest.identity().translation(tVec).rotate(qRel);
     }
 
-    private void paceBeforeWarp(AsyncWarpConfig cfg, long nextCustomTargetNanos) {
-        int effectiveFps = resolveEffectivePacingFps(cfg);
-        if (effectiveFps == 0) {
-            // Explicit FIFO VSync mode: wait for previous present to scan out
-            if (presentWaitEnabled && lastPresentId > 0L && swapchain != 0L) {
-                int wRes = KHRPresentWait.vkWaitForPresentKHR(device, swapchain, lastPresentId, 50_000_000L);
-                long vblankNow = System.nanoTime();
-                if (wRes == VK10.VK_SUCCESS) {
-                    if (lastVblankNanos > 0L) {
-                        long dt = vblankNow - lastVblankNanos;
-                        if (dt > 2_000_000L && dt < 40_000_000L) {
-                            ewmaRefreshPeriodNs = ewmaRefreshPeriodNs * 0.92 + dt * 0.08;
-                        }
-                    }
-                    lastVblankNanos = vblankNow;
+    private void writeUbo(
+            FloatBuffer buf,
+            FramePose pose,
+            FramePose histPose,
+            Matrix4f srcToCur,
+            Matrix4f curToSrc,
+            Matrix4f histToCur,
+            Matrix4f curToHist,
+            Matrix4f identityMat,
+            boolean doWarp,
+            boolean hasHistory,
+            boolean usePushPull
+    ) {
+        pose.worldProjWithBob.get(0, buf);
+        pose.invWorldProjWithBob.get(16, buf);
+        pose.baseProjWithBob.get(32, buf);
+        pose.invBaseProjWithBob.get(48, buf);
 
-                    double leadMs = cfg.getLateLatchLeadMs();
-                    if (leadMs > 0.05) {
-                        double periodNs = Math.min(ewmaRefreshPeriodNs, 1_000_000_000.0 / Math.max(30, monitorRefreshHz.get()));
-                        long leadNs = Math.round(leadMs * 1_000_000.0);
-                        long sleepNs = Math.round(periodNs) - leadNs;
-                        if (sleepNs > 500_000L && sleepNs < 30_000_000L) {
-                            preciseSleepUntil(vblankNow + sleepNs);
-                        }
-                    }
-                }
-            }
+        if (histPose != null && hasHistory) {
+            histPose.worldProjWithBob.get(64, buf);
+            histPose.invWorldProjWithBob.get(80, buf);
         } else {
-            // MAILBOX / IMMEDIATE precision frame pacing
-            preciseSleepUntil(nextCustomTargetNanos);
+            identityMat.get(64, buf);
+            identityMat.get(80, buf);
         }
+
+        srcToCur.get(96, buf);
+        curToSrc.get(112, buf);
+        histToCur.get(128, buf);
+        curToHist.get(144, buf);
+
+        // dims: outW, outH, worldW, worldH
+        buf.put(160, (float) swapchainWidth);
+        buf.put(161, (float) swapchainHeight);
+        buf.put(162, (float) pose.worldWidth);
+        buf.put(163, (float) pose.worldHeight);
+
+        // params: padX, padY, nearPlane, farPlane
+        buf.put(164, (float) pose.padX);
+        buf.put(165, (float) pose.padY);
+        buf.put(166, pose.nearPlane);
+        buf.put(167, pose.farPlane);
+
+        // flags: hasSeparateOverlay, doWarp, hasHistory, usePushPull
+        buf.put(168, pose.hasSeparateOverlay ? 1.0f : 0.0f);
+        buf.put(169, doWarp ? 1.0f : 0.0f);
+        buf.put(170, hasHistory ? 1.0f : 0.0f);
+        buf.put(171, usePushPull ? 1.0f : 0.0f);
+
+        // histDims: histWorldW, histWorldH, splatOutW, splatOutH
+        buf.put(172, (float) (histPose != null ? histPose.worldWidth : pose.worldWidth));
+        buf.put(173, (float) (histPose != null ? histPose.worldHeight : pose.worldHeight));
+        buf.put(174, (float) swapchainWidth);
+        buf.put(175, (float) swapchainHeight);
     }
 
-    private static void preciseSleepUntil(long targetNanos) {
-        long rem = targetNanos - System.nanoTime();
-        if (rem <= 0L) return;
-        // Park until 0.35ms before target, then short spin-yield tail for sub-0.1ms accuracy
-        if (rem > 1_500_000L) {
-            LockSupport.parkNanos(rem - 1_000_000L);
-        }
-        while (System.nanoTime() < targetNanos) {
-            Thread.onSpinWait();
-        }
-    }
+    // =========================================================================
+    // Command Recording: Fast Path vs Full 6DoF + 3-Layer Hole Fill
+    // =========================================================================
 
-    private void recordAndSubmitWarp(
-            SharedFrameSlot slot,
+    private void recordAndSubmitFrame(
+            SharedFrameSlot curSlot,
+            SharedFrameSlot histSlot,
             int swapchainImgIdx,
-            ByteBuffer pushBuf,
+            boolean runFull6DoF,
+            boolean usePushPull,
             long[] waitSems,
             int[] waitStages,
             int waitCount
     ) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            long dstView = directSwapchainStorage ? swapchainViews[swapchainImgIdx] : fallbackOutView;
-
-            // Update descriptor set with current slot's color texture and target storage image
-            VkDescriptorImageInfo.Buffer srcInfo = VkDescriptorImageInfo.calloc(1, stack);
-            srcInfo.get(0)
-                    .sampler(linearSampler)
-                    .imageView(slot.vkColorView)
-                    .imageLayout(VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            VkDescriptorImageInfo.Buffer dstInfo = VkDescriptorImageInfo.calloc(1, stack);
-            dstInfo.get(0)
-                    .imageView(dstView)
-                    .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
-
-            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(2, stack);
-            writes.get(0)
-                    .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                    .dstSet(descriptorSet)
-                    .dstBinding(0)
-                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                    .descriptorCount(1)
-                    .pImageInfo(srcInfo);
-            writes.get(1)
-                    .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                    .dstSet(descriptorSet)
-                    .dstBinding(1)
-                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                    .descriptorCount(1)
-                    .pImageInfo(dstInfo);
-            VK10.vkUpdateDescriptorSets(device, writes, null);
+            // Update only the per-frame mailbox texture bindings
+            if (!runFull6DoF) {
+                long worldView = curSlot.pose.hasSeparateOverlay ? curSlot.vkWorldColorView : curSlot.vkOverlayColorView;
+                writeCombinedSampler(stack, fastDs, 1, linearSampler, worldView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                writeCombinedSampler(stack, fastDs, 2, nearestSampler, curSlot.vkOverlayColorView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            } else {
+                SharedFrameSlot safeHist = (histSlot != null) ? histSlot : curSlot;
+                writeCombinedSampler(stack, splatCurDs, 1, nearestSampler, curSlot.vkWorldDepthView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                if (histSlot != null) {
+                    writeCombinedSampler(stack, splatHistDs, 1, nearestSampler, histSlot.vkWorldDepthView,
+                            VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                }
+                writeCombinedSampler(stack, resolveDs, 1, linearSampler, curSlot.vkWorldColorView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                writeCombinedSampler(stack, resolveDs, 2, nearestSampler, curSlot.vkWorldDepthView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                writeCombinedSampler(stack, resolveDs, 3, linearSampler, safeHist.vkWorldColorView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                writeCombinedSampler(stack, resolveDs, 4, nearestSampler, safeHist.vkWorldDepthView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                writeCombinedSampler(stack, finalCompositeDs, 1, nearestSampler, curSlot.vkOverlayColorView,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
 
             checkVk(VK10.vkResetFences(device, inFlightFence), "vkResetFences");
             checkVk(VK10.vkResetCommandBuffer(computeCmdBuf, 0), "vkResetCommandBuffer");
@@ -1294,70 +1577,48 @@ public final class VulkanWarpRenderer {
                     .flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             checkVk(VK10.vkBeginCommandBuffer(computeCmdBuf, begin), "vkBeginCommandBuffer");
 
-            long targetImage = directSwapchainStorage ? swapchainImages[swapchainImgIdx] : fallbackOutImage;
+            if (timestampQueryPool != 0L) {
+                VK10.vkCmdResetQueryPool(computeCmdBuf, timestampQueryPool, 0, 2);
+                VK10.vkCmdWriteTimestamp(computeCmdBuf, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestampQueryPool, 0);
+            }
 
-            // Transition compute output image UNDEFINED -> GENERAL
-            cmdImageBarrier(
-                    stack, computeCmdBuf, targetImage,
-                    0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
-                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            if (!runFull6DoF) {
+                recordFastPath(stack);
+            } else {
+                recordFull6DoFPath(stack, curSlot, histSlot, usePushPull);
+            }
+
+            // Blit finalOutImg (RGBA8) -> swapchain image (BGRA8 / RGBA8)
+            cmdImageBarrier(stack, computeCmdBuf, finalOutImg.image,
+                    VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_TRANSFER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, swapchainImages[swapchainImgIdx],
+                    0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+            VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
+            blit.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            blit.get(0).srcOffsets(0).set(0, 0, 0);
+            blit.get(0).srcOffsets(1).set(swapchainWidth, swapchainHeight, 1);
+            blit.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            blit.get(0).dstOffsets(0).set(0, 0, 0);
+            blit.get(0).dstOffsets(1).set(swapchainWidth, swapchainHeight, 1);
+            VK10.vkCmdBlitImage(
+                    computeCmdBuf,
+                    finalOutImg.image, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    swapchainImages[swapchainImgIdx], VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    blit, VK10.VK_FILTER_NEAREST
             );
 
-            // Dispatch 3DoF warp compute shader
-            VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline);
-            VK10.vkCmdBindDescriptorSets(
-                    computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0,
-                    stack.longs(descriptorSet), null);
-            VK10.vkCmdPushConstants(
-                    computeCmdBuf, pipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBuf);
-            int groupsX = (swapchainWidth + 15) / 16;
-            int groupsY = (swapchainHeight + 15) / 16;
-            VK10.vkCmdDispatch(computeCmdBuf, groupsX, groupsY, 1);
+            cmdImageBarrier(stack, computeCmdBuf, swapchainImages[swapchainImgIdx],
+                    VK10.VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                    VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
-            if (directSwapchainStorage) {
-                // Transition swapchain image GENERAL -> PRESENT_SRC_KHR
-                cmdImageBarrier(
-                        stack, computeCmdBuf, swapchainImages[swapchainImgIdx],
-                        VK10.VK_ACCESS_SHADER_WRITE_BIT, 0,
-                        VK10.VK_IMAGE_LAYOUT_GENERAL, KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
-                );
-            } else {
-                // Blit fallback RGBA8 output -> swapchain image (on graphics/present queue)
-                cmdImageBarrier(
-                        stack, computeCmdBuf, fallbackOutImage,
-                        VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_TRANSFER_READ_BIT,
-                        VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT
-                );
-                cmdImageBarrier(
-                        stack, computeCmdBuf, swapchainImages[swapchainImgIdx],
-                        0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT
-                );
-
-                VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
-                blit.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-                blit.get(0).srcOffsets(0).set(0, 0, 0);
-                blit.get(0).srcOffsets(1).set(swapchainWidth, swapchainHeight, 1);
-                blit.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-                blit.get(0).dstOffsets(0).set(0, 0, 0);
-                blit.get(0).dstOffsets(1).set(swapchainWidth, swapchainHeight, 1);
-                VK10.vkCmdBlitImage(
-                        computeCmdBuf,
-                        fallbackOutImage, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        swapchainImages[swapchainImgIdx], VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        blit, VK10.VK_FILTER_NEAREST
-                );
-
-                cmdImageBarrier(
-                        stack, computeCmdBuf, swapchainImages[swapchainImgIdx],
-                        VK10.VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-                        VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
-                );
+            if (timestampQueryPool != 0L) {
+                VK10.vkCmdWriteTimestamp(computeCmdBuf, VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampQueryPool, 1);
             }
 
             checkVk(VK10.vkEndCommandBuffer(computeCmdBuf), "vkEndCommandBuffer");
@@ -1382,6 +1643,205 @@ public final class VulkanWarpRenderer {
             checkVk(VK10.vkQueueSubmit(computeQueue, submit, inFlightFence), "vkQueueSubmit");
         }
     }
+
+    private void recordFastPath(MemoryStack stack) {
+        cmdImageBarrier(stack, computeCmdBuf, finalOutImg.image,
+                0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, fastPipeline);
+        VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, fastPipeLayout, 0,
+                stack.longs(fastDs), null);
+        VK10.vkCmdDispatch(computeCmdBuf, divCeil(swapchainWidth, 16), divCeil(swapchainHeight, 16), 1);
+    }
+
+    private void recordFull6DoFPath(MemoryStack stack, SharedFrameSlot curSlot, SharedFrameSlot histSlot, boolean usePushPull) {
+        IntBuffer push4 = stack.mallocInt(4);
+        VkClearColorValue clearMaxUint = VkClearColorValue.calloc(stack);
+        clearMaxUint.uint32(0, 0xFFFFFFFF);
+        VkImageSubresourceRange colorRange = VkImageSubresourceRange.calloc(stack)
+                .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
+
+        // ---------------------------------------------------------------------
+        // Pass 1: Clear curDepthMin (+ histDepthMin) -> Forward Depth Splat
+        // ---------------------------------------------------------------------
+        cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VK10.vkCmdClearColorImage(computeCmdBuf, curDepthMinImg.image, VK10.VK_IMAGE_LAYOUT_GENERAL, clearMaxUint, colorRange);
+
+        cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VK10.vkCmdClearColorImage(computeCmdBuf, histDepthMinImg.image, VK10.VK_IMAGE_LAYOUT_GENERAL, clearMaxUint, colorRange);
+
+        cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeline);
+
+        // 1a. Current world frame full-res splat
+        VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeLayout, 0,
+                stack.longs(splatCurDs), null);
+        push4.put(0, 0).put(1, curDepthMinImg.width).put(2, curDepthMinImg.height).put(3, 0);
+        VK10.vkCmdPushConstants(computeCmdBuf, splatPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+        VK10.vkCmdDispatch(computeCmdBuf, divCeil(curSlot.worldWidth, 16), divCeil(curSlot.worldHeight, 16), 1);
+
+        // 1b. History world frame half-res splat (every 2x2 source pixel)
+        if (histSlot != null) {
+            VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeLayout, 0,
+                    stack.longs(splatHistDs), null);
+            push4.put(0, 1).put(1, histDepthMinImg.width).put(2, histDepthMinImg.height).put(3, 0);
+            VK10.vkCmdPushConstants(computeCmdBuf, splatPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+            VK10.vkCmdDispatch(computeCmdBuf,
+                    divCeil(divCeil(histSlot.worldWidth, 2), 16),
+                    divCeil(divCeil(histSlot.worldHeight, 2), 16), 1);
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 2: Full-Res Backward 6DoF Resolve + Sky + History Backfill
+        // ---------------------------------------------------------------------
+        cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        cmdImageBarrier(stack, computeCmdBuf, warpColorImg.image,
+                0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        cmdImageBarrier(stack, computeCmdBuf, warpDepthImg.image,
+                0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeline);
+        VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, resolvePipeLayout, 0,
+                stack.longs(resolveDs), null);
+        VK10.vkCmdDispatch(computeCmdBuf, divCeil(swapchainWidth, 16), divCeil(swapchainHeight, 16), 1);
+
+        // ---------------------------------------------------------------------
+        // Pass 3a & 3b: Depth-Aware Background-Biased Push-Pull Pyramid
+        // ---------------------------------------------------------------------
+        if (usePushPull) {
+            // Pull levels 0..PYR_LEVELS-1
+            VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pullPipeline);
+            for (int lvl = 0; lvl < PYR_LEVELS; lvl++) {
+                GpuImage srcC = (lvl == 0) ? warpColorImg : pyrColor[lvl - 1];
+                GpuImage srcD = (lvl == 0) ? warpDepthImg : pyrDepth[lvl - 1];
+                GpuImage dstC = pyrColor[lvl];
+                GpuImage dstD = pyrDepth[lvl];
+
+                cmdImageBarrier(stack, computeCmdBuf, srcC.image,
+                        VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                        VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                cmdImageBarrier(stack, computeCmdBuf, srcD.image,
+                        VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                        VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                cmdImageBarrier(stack, computeCmdBuf, dstC.image,
+                        0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                        VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                        VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                cmdImageBarrier(stack, computeCmdBuf, dstD.image,
+                        0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                        VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                        VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+                VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pullPipeLayout, 0,
+                        stack.longs(pullDs[lvl]), null);
+                push4.put(0, srcC.width).put(1, srcC.height).put(2, dstC.width).put(3, dstC.height);
+                VK10.vkCmdPushConstants(computeCmdBuf, pullPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+                VK10.vkCmdDispatch(computeCmdBuf, divCeil(dstC.width, 16), divCeil(dstC.height, 16), 1);
+            }
+
+            // Transition coarsest level to SHADER_READ_ONLY_OPTIMAL for push upsampling
+            cmdImageBarrier(stack, computeCmdBuf, pyrColor[PYR_LEVELS - 1].image,
+                    VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+            // Push upsample from coarsest (PYR_LEVELS-2) down to level 0
+            VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeline);
+            for (int lvl = PYR_LEVELS - 2; lvl >= 0; lvl--) {
+                GpuImage fine = pyrColor[lvl];
+                // Fine was SHADER_READ_ONLY_OPTIMAL from pull -> transition back to GENERAL for read-modify-write
+                cmdImageBarrier(stack, computeCmdBuf, fine.image,
+                        VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+                VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeLayout, 0,
+                        stack.longs(pushDs[lvl]), null);
+                push4.put(0, fine.width).put(1, fine.height).put(2, 0).put(3, 0);
+                VK10.vkCmdPushConstants(computeCmdBuf, pushPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+                VK10.vkCmdDispatch(computeCmdBuf, divCeil(fine.width, 16), divCeil(fine.height, 16), 1);
+
+                // Transition filled fine level to SHADER_READ_ONLY_OPTIMAL for next finer level / final composite
+                cmdImageBarrier(stack, computeCmdBuf, fine.image,
+                        VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                        VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
+
+            // Transition full-res warpColorImg and unused coarsest pyr level back to GENERAL
+            cmdImageBarrier(stack, computeCmdBuf, warpColorImg.image,
+                    VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrColor[PYR_LEVELS - 1].image,
+                    VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else {
+            // No push-pull: warpColorImg is already GENERAL, just barrier write->read and ensure pyrColor[0]/coarsest are valid layouts
+            cmdImageBarrier(stack, computeCmdBuf, warpColorImg.image,
+                    VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrColor[0].image,
+                    0, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrColor[PYR_LEVELS - 1].image,
+                    0, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeline);
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 4: Final Hole Apply + Crisp Unwarped Hand/2D HUD Composite
+        // ---------------------------------------------------------------------
+        cmdImageBarrier(stack, computeCmdBuf, finalOutImg.image,
+                0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeLayout, 0,
+                stack.longs(finalCompositeDs), null);
+        push4.put(0, swapchainWidth).put(1, swapchainHeight).put(2, usePushPull ? 1 : 2).put(3, 0);
+        VK10.vkCmdPushConstants(computeCmdBuf, pushPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+        VK10.vkCmdDispatch(computeCmdBuf, divCeil(swapchainWidth, 16), divCeil(swapchainHeight, 16), 1);
+    }
+
+    // =========================================================================
+    // Present, Pacing, Helpers & Cleanup
+    // =========================================================================
 
     private void presentSwapchainImage(int imgIdx) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -1414,13 +1874,102 @@ public final class VulkanWarpRenderer {
         }
     }
 
+    private int resolveEffectivePacingFps(AsyncWarpConfig cfg) {
+        int configured = cfg.getTargetWarpFps();
+        if (configured > 0) return configured;
+        if (configured == 0 && activePresentMode != KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
+            return Math.max(60, monitorRefreshHz.get());
+        }
+        return 0;
+    }
+
+    private void paceBeforeWarp(AsyncWarpConfig cfg, long nextCustomTargetNanos) {
+        int effectiveFps = resolveEffectivePacingFps(cfg);
+        if (effectiveFps == 0) {
+            if (presentWaitEnabled && lastPresentId > 0L && swapchain != 0L) {
+                int wRes = KHRPresentWait.vkWaitForPresentKHR(device, swapchain, lastPresentId, 50_000_000L);
+                long vblankNow = System.nanoTime();
+                if (wRes == VK10.VK_SUCCESS) {
+                    if (lastVblankNanos > 0L) {
+                        long dt = vblankNow - lastVblankNanos;
+                        if (dt > 2_000_000L && dt < 40_000_000L) {
+                            ewmaRefreshPeriodNs = ewmaRefreshPeriodNs * 0.92 + dt * 0.08;
+                        }
+                    }
+                    lastVblankNanos = vblankNow;
+
+                    double leadMs = cfg.getLateLatchLeadMs();
+                    if (leadMs > 0.05) {
+                        double periodNs = Math.min(ewmaRefreshPeriodNs, 1_000_000_000.0 / Math.max(30, monitorRefreshHz.get()));
+                        long leadNs = Math.round(leadMs * 1_000_000.0);
+                        long sleepNs = Math.round(periodNs) - leadNs;
+                        if (sleepNs > 500_000L && sleepNs < 30_000_000L) {
+                            preciseSleepUntil(vblankNow + sleepNs);
+                        }
+                    }
+                }
+            }
+        } else {
+            preciseSleepUntil(nextCustomTargetNanos);
+        }
+    }
+
+    private static void preciseSleepUntil(long targetNanos) {
+        long rem = targetNanos - System.nanoTime();
+        if (rem <= 0L) return;
+        if (rem > 1_500_000L) {
+            LockSupport.parkNanos(rem - 1_000_000L);
+        }
+        while (System.nanoTime() < targetNanos) {
+            Thread.onSpinWait();
+        }
+    }
+
+    private void writeCombinedSampler(MemoryStack stack, long ds, int binding, long sampler, long view, int layout) {
+        VkDescriptorImageInfo.Buffer ii = VkDescriptorImageInfo.calloc(1, stack);
+        ii.get(0).sampler(sampler).imageView(view).imageLayout(layout);
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.calloc(1, stack);
+        w.get(0)
+                .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                .dstSet(ds)
+                .dstBinding(binding)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .descriptorCount(1)
+                .pImageInfo(ii);
+        VK10.vkUpdateDescriptorSets(device, w, null);
+    }
+
+    private void writeStorageImage(MemoryStack stack, long ds, int binding, long view) {
+        VkDescriptorImageInfo.Buffer ii = VkDescriptorImageInfo.calloc(1, stack);
+        ii.get(0).imageView(view).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+        VkWriteDescriptorSet.Buffer w = VkWriteDescriptorSet.calloc(1, stack);
+        w.get(0)
+                .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                .dstSet(ds)
+                .dstBinding(binding)
+                .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .descriptorCount(1)
+                .pImageInfo(ii);
+        VK10.vkUpdateDescriptorSets(device, w, null);
+    }
+
+    private int findMemoryType(MemoryStack stack, int typeFilter, int props) {
+        VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.malloc(stack);
+        VK10.vkGetPhysicalDeviceMemoryProperties(physicalDevice, memProps);
+        for (int i = 0; i < memProps.memoryTypeCount(); i++) {
+            if ((typeFilter & (1 << i)) != 0
+                    && (memProps.memoryTypes(i).propertyFlags() & props) == props) {
+                return i;
+            }
+        }
+        throw new IllegalStateException("No Vulkan memory type matching filter=0x" + Integer.toHexString(typeFilter));
+    }
+
     private void recordFrameInterval(double dtMs) {
         if (dtMs <= 0.0 || dtMs > 500.0) return;
         intervalWindowMs[intervalCursor] = dtMs;
         intervalCursor = (intervalCursor + 1) % intervalWindowMs.length;
-        if (intervalCount < intervalWindowMs.length) {
-            intervalCount++;
-        }
+        if (intervalCount < intervalWindowMs.length) intervalCount++;
         if ((intervalCursor & 63) == 0 && intervalCount >= 32) {
             double[] copy = Arrays.copyOf(intervalWindowMs, intervalCount);
             Arrays.sort(copy);
@@ -1430,15 +1979,10 @@ public final class VulkanWarpRenderer {
     }
 
     private static void cmdImageBarrier(
-            MemoryStack stack,
-            VkCommandBuffer cmd,
-            long image,
-            int srcAccess,
-            int dstAccess,
-            int oldLayout,
-            int newLayout,
-            int srcStage,
-            int dstStage
+            MemoryStack stack, VkCommandBuffer cmd, long image,
+            int srcAccess, int dstAccess,
+            int oldLayout, int newLayout,
+            int srcStage, int dstStage
     ) {
         VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack);
         barrier.get(0)
@@ -1459,19 +2003,16 @@ public final class VulkanWarpRenderer {
         VK10.vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, null, null, barrier);
     }
 
-    private void destroySwapchainOnly() {
+    private void destroySwapchainAndWorkImages() {
         if (device == null) return;
-        if (fallbackOutView != 0L) {
-            VK10.vkDestroyImageView(device, fallbackOutView, null);
-            fallbackOutView = 0L;
-        }
-        if (fallbackOutImage != 0L) {
-            VK10.vkDestroyImage(device, fallbackOutImage, null);
-            fallbackOutImage = 0L;
-        }
-        if (fallbackOutMemory != 0L) {
-            VK10.vkFreeMemory(device, fallbackOutMemory, null);
-            fallbackOutMemory = 0L;
+        finalOutImg.destroy(device);
+        curDepthMinImg.destroy(device);
+        histDepthMinImg.destroy(device);
+        warpColorImg.destroy(device);
+        warpDepthImg.destroy(device);
+        for (int i = 0; i < PYR_LEVELS; i++) {
+            pyrColor[i].destroy(device);
+            pyrDepth[i].destroy(device);
         }
         for (long v : swapchainViews) {
             if (v != 0L) VK10.vkDestroyImageView(device, v, null);
@@ -1490,16 +2031,41 @@ public final class VulkanWarpRenderer {
     private void cleanupVulkan() {
         if (device != null) {
             VK10.vkDeviceWaitIdle(device);
-            destroySwapchainOnly();
+            destroySwapchainAndWorkImages();
+            if (timestampQueryPool != 0L) VK10.vkDestroyQueryPool(device, timestampQueryPool, null);
             if (inFlightFence != 0L) VK10.vkDestroyFence(device, inFlightFence, null);
             if (renderFinishedSem != 0L) VK10.vkDestroySemaphore(device, renderFinishedSem, null);
             if (imageAvailableSem != 0L) VK10.vkDestroySemaphore(device, imageAvailableSem, null);
             if (computeCmdPool != 0L) VK10.vkDestroyCommandPool(device, computeCmdPool, null);
             if (descriptorPool != 0L) VK10.vkDestroyDescriptorPool(device, descriptorPool, null);
-            if (computePipeline != 0L) VK10.vkDestroyPipeline(device, computePipeline, null);
-            if (pipelineLayout != 0L) VK10.vkDestroyPipelineLayout(device, pipelineLayout, null);
-            if (descriptorSetLayout != 0L) VK10.vkDestroyDescriptorSetLayout(device, descriptorSetLayout, null);
+
+            if (fastPipeline != 0L) VK10.vkDestroyPipeline(device, fastPipeline, null);
+            if (splatPipeline != 0L) VK10.vkDestroyPipeline(device, splatPipeline, null);
+            if (resolvePipeline != 0L) VK10.vkDestroyPipeline(device, resolvePipeline, null);
+            if (pullPipeline != 0L) VK10.vkDestroyPipeline(device, pullPipeline, null);
+            if (pushPipeline != 0L) VK10.vkDestroyPipeline(device, pushPipeline, null);
+
+            if (fastPipeLayout != 0L) VK10.vkDestroyPipelineLayout(device, fastPipeLayout, null);
+            if (splatPipeLayout != 0L) VK10.vkDestroyPipelineLayout(device, splatPipeLayout, null);
+            if (resolvePipeLayout != 0L) VK10.vkDestroyPipelineLayout(device, resolvePipeLayout, null);
+            if (pullPipeLayout != 0L) VK10.vkDestroyPipelineLayout(device, pullPipeLayout, null);
+            if (pushPipeLayout != 0L) VK10.vkDestroyPipelineLayout(device, pushPipeLayout, null);
+
+            if (fastDsl != 0L) VK10.vkDestroyDescriptorSetLayout(device, fastDsl, null);
+            if (splatDsl != 0L) VK10.vkDestroyDescriptorSetLayout(device, splatDsl, null);
+            if (resolveDsl != 0L) VK10.vkDestroyDescriptorSetLayout(device, resolveDsl, null);
+            if (pullDsl != 0L) VK10.vkDestroyDescriptorSetLayout(device, pullDsl, null);
+            if (pushDsl != 0L) VK10.vkDestroyDescriptorSetLayout(device, pushDsl, null);
+
+            if (uboMappedAddr != 0L && uboMemory != 0L) {
+                VK10.vkUnmapMemory(device, uboMemory);
+                uboMappedAddr = 0L;
+            }
+            if (uboBuffer != 0L) VK10.vkDestroyBuffer(device, uboBuffer, null);
+            if (uboMemory != 0L) VK10.vkFreeMemory(device, uboMemory, null);
             if (linearSampler != 0L) VK10.vkDestroySampler(device, linearSampler, null);
+            if (nearestSampler != 0L) VK10.vkDestroySampler(device, nearestSampler, null);
+
             VK10.vkDestroyDevice(device, null);
             device = null;
         }
@@ -1512,6 +2078,90 @@ public final class VulkanWarpRenderer {
             vkInstance = null;
         }
         log.info("[AsyncWarp][VK] Vulkan resources destroyed cleanly.");
+    }
+
+    private void dumpFinalOutImagePng() {
+        if (finalOutImg.image == 0L || swapchainWidth <= 0 || swapchainHeight <= 0) return;
+        int w = swapchainWidth;
+        int h = swapchainHeight;
+        long byteSize = (long) w * (long) h * 4L;
+        long buf = 0L;
+        long mem = 0L;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkBufferCreateInfo bCi = VkBufferCreateInfo.calloc(stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
+                    .size(byteSize)
+                    .usage(VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                    .sharingMode(VK10.VK_SHARING_MODE_EXCLUSIVE);
+            LongBuffer pBuf = stack.mallocLong(1);
+            checkVk(VK10.vkCreateBuffer(device, bCi, null, pBuf), "vkCreateBuffer(dump)");
+            buf = pBuf.get(0);
+
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
+            VK10.vkGetBufferMemoryRequirements(device, buf, req);
+            int memType = findMemoryType(stack, req.memoryTypeBits(),
+                    VK10.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK10.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ai = VkMemoryAllocateInfo.calloc(stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+                    .allocationSize(req.size())
+                    .memoryTypeIndex(memType);
+            LongBuffer pMem = stack.mallocLong(1);
+            checkVk(VK10.vkAllocateMemory(device, ai, null, pMem), "vkAllocateMemory(dump)");
+            mem = pMem.get(0);
+            checkVk(VK10.vkBindBufferMemory(device, buf, mem, 0L), "vkBindBufferMemory(dump)");
+
+            checkVk(VK10.vkResetFences(device, inFlightFence), "vkResetFences(dump)");
+            checkVk(VK10.vkResetCommandBuffer(computeCmdBuf, 0), "vkResetCommandBuffer(dump)");
+            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                    .flags(VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+            checkVk(VK10.vkBeginCommandBuffer(computeCmdBuf, begin), "vkBeginCommandBuffer(dump)");
+
+            org.lwjgl.vulkan.VkBufferImageCopy.Buffer copy = org.lwjgl.vulkan.VkBufferImageCopy.calloc(1, stack);
+            copy.get(0).imageSubresource()
+                    .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+            copy.get(0).imageExtent().set(w, h, 1);
+            VK10.vkCmdCopyImageToBuffer(computeCmdBuf, finalOutImg.image,
+                    VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, copy);
+            checkVk(VK10.vkEndCommandBuffer(computeCmdBuf), "vkEndCommandBuffer(dump)");
+
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .pCommandBuffers(stack.pointers(computeCmdBuf));
+            checkVk(VK10.vkQueueSubmit(computeQueue, submit, inFlightFence), "vkQueueSubmit(dump)");
+            checkVk(VK10.vkWaitForFences(device, inFlightFence, true, 1_000_000_000L), "vkWaitForFences(dump)");
+
+            PointerBuffer pp = stack.mallocPointer(1);
+            checkVk(VK10.vkMapMemory(device, mem, 0L, byteSize, 0, pp), "vkMapMemory(dump)");
+            ByteBuffer mapped = MemoryUtil.memByteBuffer(pp.get(0), (int) byteSize);
+            try {
+                java.nio.file.Files.createDirectories(debugDumpDir);
+                java.awt.image.BufferedImage bi = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+                for (int y = 0; y < h; y++) {
+                    int rowBase = y * w * 4;
+                    for (int x = 0; x < w; x++) {
+                        int i = rowBase + x * 4;
+                        int r = mapped.get(i) & 0xFF;
+                        int g = mapped.get(i + 1) & 0xFF;
+                        int b = mapped.get(i + 2) & 0xFF;
+                        bi.setRGB(x, y, (0xFF << 24) | (r << 16) | (g << 8) | b);
+                    }
+                }
+                javax.imageio.ImageIO.write(bi, "png", debugDumpDir.resolve("vulkan_6dof_out.png").toFile());
+                log.info("[AsyncWarp][Phase2Test] Saved Vulkan 6DoF warped output to {}", debugDumpDir.resolve("vulkan_6dof_out.png"));
+            } finally {
+                VK10.vkUnmapMemory(device, mem);
+            }
+        } catch (Throwable t) {
+            log.error("[AsyncWarp][Phase2Test] Failed dumping Vulkan finalOutImg", t);
+        } finally {
+            if (buf != 0L) VK10.vkDestroyBuffer(device, buf, null);
+            if (mem != 0L) VK10.vkFreeMemory(device, mem, null);
+        }
+    }
+
+    private static int divCeil(int a, int b) {
+        return (a + b - 1) / b;
     }
 
     private static void sleepMillis(long ms) {

@@ -58,6 +58,10 @@ neoForge {
             if (project.findProperty('phase1SmokeTest') == 'true') {
                 systemProperty 'asyncwarp.phase1SmokeTest', 'true'
             }
+            if (project.findProperty('phase2WorldTest') == 'true') {
+                systemProperty 'asyncwarp.phase2WorldTest', 'true'
+                programArguments.addAll('--quickPlaySingleplayer', 'New World')
+            }
         }
 
         configureEach {

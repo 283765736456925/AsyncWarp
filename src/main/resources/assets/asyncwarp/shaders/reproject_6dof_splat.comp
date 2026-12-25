@@ -1,0 +1,122 @@
+#version 450
+// AsyncWarp Phase 2 - 6DoF Pass 1: Crack-Free Forward Depth Splat (Current Full-Res & History Half-Res)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform WarpUniforms {
+    mat4 worldProj;
+    mat4 invWorldProj;
+    mat4 baseProj;
+    mat4 invBaseProj;
+    mat4 histWorldProj;
+    mat4 invHistWorldProj;
+    mat4 srcToCur;
+    mat4 curToSrc;
+    mat4 histToCur;
+    mat4 curToHist;
+    vec4 dims;      // x=outW, y=outH, z=worldW, w=worldH
+    vec4 params;    // x=padX, y=padY, z=nearPlane, w=farPlane
+    vec4 flags;     // x=hasSeparateOverlay, y=doWarp, z=hasHistory, w=usePushPull
+    vec4 histDims;  // x=histWorldW, y=histWorldH, z=splatOutW, w=splatOutH
+} ubo;
+
+layout(set = 0, binding = 1) uniform sampler2D uSrcDepth;
+layout(set = 0, binding = 2, r32ui) uniform uimage2D uDstDepthMin;
+
+layout(push_constant) uniform SplatPush {
+    // x = isHistory (0=current full-res, 1=history half-res), y = dstW, z = dstH, w = unused
+    ivec4 info;
+} pc;
+
+vec3 unprojectView(ivec2 glPx, float d, vec2 invSrcSize, mat4 invProj) {
+    vec2 uvGl = (vec2(glPx) + 0.5) * invSrcSize;
+    vec4 clip = vec4(uvGl * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+    vec4 viewH = invProj * clip;
+    return viewH.xyz / viewH.w;
+}
+
+void writeMinDepth(ivec2 tp, int dstW, int dstH, uint zBits) {
+    if (tp.x < 0 || tp.x >= dstW || tp.y < 0 || tp.y >= dstH) {
+        return;
+    }
+    // Early non-atomic check cuts atomic contention drastically
+    uint cur = imageLoad(uDstDepthMin, tp).r;
+    if (zBits < cur) {
+        imageAtomicMin(uDstDepthMin, tp, zBits);
+    }
+}
+
+void main() {
+    bool isHist = (pc.info.x != 0);
+    int srcW = isHist ? int(ubo.histDims.x) : int(ubo.dims.z);
+    int srcH = isHist ? int(ubo.histDims.y) : int(ubo.dims.w);
+    int dstW = pc.info.y;
+    int dstH = pc.info.z;
+
+    // For history pass, process every 2x2 source texel (4x faster, feeds half-res histDepthMin)
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 glPx = isHist ? (gid * 2) : gid;
+    if (glPx.x >= srcW || glPx.y >= srcH) {
+        return;
+    }
+
+    float d = texelFetch(uSrcDepth, glPx, 0).r;
+    // Skip sky pixels (d == 1.0) so sky never occludes foreground geometry
+    if (d >= 0.99999 || d <= 0.0) {
+        return;
+    }
+
+    mat4 invProj = isHist ? ubo.invHistWorldProj : ubo.invWorldProj;
+    mat4 rigid = isHist ? ubo.histToCur : ubo.srcToCur;
+    vec2 invSrcSize = 1.0 / vec2(float(srcW), float(srcH));
+
+    vec3 pSrc = unprojectView(glPx, d, invSrcSize, invProj);
+    vec3 pCur = (rigid * vec4(pSrc, 1.0)).xyz;
+
+    // Reject geometry behind or too close to current near plane
+    if (pCur.z >= -0.03) {
+        return;
+    }
+
+    vec4 clipCur = ubo.baseProj * vec4(pCur, 1.0);
+    if (clipCur.w <= 1e-4) {
+        return;
+    }
+    vec2 ndcCur = clipCur.xy / clipCur.w;
+
+    // Convert OpenGL NDC (+Y up) -> Vulkan top-left pixel (0..dstW, 0..dstH)
+    vec2 outF = vec2(
+        (ndcCur.x * 0.5 + 0.5) * float(dstW),
+        (0.5 - ndcCur.y * 0.5) * float(dstH)
+    );
+    if (outF.x < -2.0 || outF.x > float(dstW) + 2.0 || outF.y < -2.0 || outF.y > float(dstH) + 2.0) {
+        return;
+    }
+
+    float zCur = -pCur.z; // strictly positive -> floatBitsToUint preserves numeric order
+    uint zBits = floatBitsToUint(zCur);
+    ivec2 centerPx = ivec2(floor(outF));
+
+    writeMinDepth(centerPx, dstW, dstH, zBits);
+
+    // Crack-free 2x2 splat ONLY on continuous surfaces (keeps silhouettes razor-sharp 1px!)
+    if (!isHist && glPx.x + 1 < srcW && glPx.y + 1 < srcH) {
+        float dR = texelFetch(uSrcDepth, glPx + ivec2(1, 0), 0).r;
+        float dU = texelFetch(uSrcDepth, glPx + ivec2(0, 1), 0).r;
+        if (dR < 0.99999 && dU < 0.99999) {
+            float zSrc = -pSrc.z;
+            float zR = -unprojectView(glPx + ivec2(1, 0), dR, invSrcSize, invProj).z;
+            float zU = -unprojectView(glPx + ivec2(0, 1), dU, invSrcSize, invProj).z;
+            float tol = 0.035 * zSrc + 0.06;
+            if (abs(zR - zSrc) <= tol && abs(zU - zSrc) <= tol) {
+                // Slight bias on secondary 2x2 corners so exact center pixels win ties
+                uint zBias = floatBitsToUint(zCur * 1.001 + 0.002);
+                ivec2 basePx = ivec2(floor(outF - 0.5));
+                writeMinDepth(basePx, dstW, dstH, zBias);
+                writeMinDepth(basePx + ivec2(1, 0), dstW, dstH, zBias);
+                writeMinDepth(basePx + ivec2(0, 1), dstW, dstH, zBias);
+                writeMinDepth(basePx + ivec2(1, 1), dstW, dstH, zBias);
+            }
+        }
+    }
+}

@@ -1,6 +1,8 @@
 {
   "key.categories.asyncwarp": "AsyncWarp 异步重投影",
+  "key.asyncwarp.mode": "切换重投影模式 (6DoF/3DoF/1:1直通)",
+  "key.asyncwarp.overscan": "切换对称超视场 (0%/15%/25%/30%/40%)",
   "key.asyncwarp.toggle": "开关异步重投影 (ON/OFF)",
   "key.asyncwarp.world_cap": "切换测试世界限帧 (关/10/20/30)",
-  "key.asyncwarp.warp_pacing": "切换重投影输出节拍 (VSync/165/240/330)"
+  "key.asyncwarp.warp_pacing": "切换重投影输出节拍 (Auto/240/330/FIFO)"
 }

@@ -1,0 +1,72 @@
+#version 450
+// AsyncWarp Phase 2 - 6DoF Pass 3a: Depth-Aware Background-Biased Pyramid Pull (Downsample)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcColor;
+layout(set = 0, binding = 1) uniform sampler2D uSrcDepth;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uDstColor;
+layout(set = 0, binding = 3, r32f) writeonly uniform image2D uDstDepth;
+
+layout(push_constant) uniform PullPush {
+    ivec4 dims; // x=srcW, y=srcH, z=dstW, w=dstH
+} pc;
+
+void main() {
+    ivec2 dstPx = ivec2(gl_GlobalInvocationID.xy);
+    int srcW = pc.dims.x;
+    int srcH = pc.dims.y;
+    int dstW = pc.dims.z;
+    int dstH = pc.dims.w;
+    if (dstPx.x >= dstW || dstPx.y >= dstH) {
+        return;
+    }
+
+    ivec2 base = dstPx * 2;
+    vec4 colors[4];
+    float depths[4];
+    float maxDepth = 0.0;
+    int validCount = 0;
+
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int idx = dy * 2 + dx;
+            ivec2 sp = min(base + ivec2(dx, dy), ivec2(srcW - 1, srcH - 1));
+            vec4 c = texelFetch(uSrcColor, sp, 0);
+            float z = texelFetch(uSrcDepth, sp, 0).r;
+            colors[idx] = c;
+            depths[idx] = z;
+            if (c.a > 0.001) {
+                maxDepth = max(maxDepth, z);
+                validCount++;
+            }
+        }
+    }
+
+    if (validCount == 0) {
+        imageStore(uDstColor, dstPx, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(uDstDepth, dstPx, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Strongly favor farthest (background) samples so foreground silhouettes NEVER bleed into disocclusion holes!
+    vec3 sumRgb = vec3(0.0);
+    float sumW = 0.0;
+    float denom = max(maxDepth, 0.25);
+    for (int i = 0; i < 4; i++) {
+        if (colors[i].a > 0.001) {
+            float relDiff = max(0.0, maxDepth - depths[i]) / denom;
+            float w = colors[i].a * exp(-10.0 * relDiff);
+            sumRgb += (colors[i].rgb / colors[i].a) * w;
+            sumW += w;
+        }
+    }
+
+    if (sumW > 1e-6) {
+        imageStore(uDstColor, dstPx, vec4(sumRgb / sumW, 1.0));
+        imageStore(uDstDepth, dstPx, vec4(maxDepth, 0.0, 0.0, 0.0));
+    } else {
+        imageStore(uDstColor, dstPx, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(uDstDepth, dstPx, vec4(0.0, 0.0, 0.0, 0.0));
+    }
+}

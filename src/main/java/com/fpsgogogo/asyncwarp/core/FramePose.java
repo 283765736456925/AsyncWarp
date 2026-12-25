@@ -4,12 +4,16 @@ import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 
 /**
- * Immutable camera & input pose snapshot captured at the exact moment a Minecraft world frame is rendered.
+ * Immutable camera, projection, overscan, and input pose snapshot captured at the exact moment
+ * a Minecraft world frame is rendered.
  */
 public final class FramePose {
     public final long frameIndex;
     public final long captureNanos;
+    public final long continuityEpoch;
     public final boolean warpEligible;
+    /** True when world is in worldColor/worldDepth (overscanned) and Hand+HUD is in overlayColor (native). */
+    public final boolean hasSeparateOverlay;
 
     // Exact Minecraft Camera orientation (degrees) and position (world coords)
     public final float yawDeg;
@@ -22,15 +26,25 @@ public final class FramePose {
     // Exact MC Camera rotation quaternion: camera-space -> world-space
     public final Quaternionf cameraRotation;
 
-    // Projection scale factors extracted straight from GameRenderer.getProjectionMatrix(fov)
-    // m00 = 1 / (aspect * tan(fovY / 2)), m11 = 1 / tan(fovY / 2)
-    public final float projM00;
-    public final float projM11;
+    // Viewport & Overscan geometry
+    public final int winWidth;
+    public final int winHeight;
+    public final int worldWidth;
+    public final int worldHeight;
+    public final int padX;
+    public final int padY;
+    public final float scaleX;
+    public final float scaleY;
+
+    // Projection matrices:
+    //  worldProjWithBob = S_inv * baseProj * bobMat  (exact matrix used to render worldTarget)
+    //  baseProjWithBob  = baseProj * bobMat          (exact un-overscanned screen projection)
     public final float nearPlane;
     public final float farPlane;
-
-    // Full projection matrix (saved for Phase 2 6DoF)
-    public final Matrix4f pureProjection;
+    public final Matrix4f worldProjWithBob;
+    public final Matrix4f invWorldProjWithBob;
+    public final Matrix4f baseProjWithBob;
+    public final Matrix4f invBaseProjWithBob;
 
     // Exact MC-consumed mouse counter snapshot at the moment this world frame was rendered
     public final double mcTotalDxAtCapture;
@@ -39,7 +53,9 @@ public final class FramePose {
     public FramePose(
             long frameIndex,
             long captureNanos,
+            long continuityEpoch,
             boolean warpEligible,
+            boolean hasSeparateOverlay,
             float yawDeg,
             float pitchDeg,
             float rollDeg,
@@ -47,17 +63,23 @@ public final class FramePose {
             double posY,
             double posZ,
             Quaternionf cameraRotation,
-            float projM00,
-            float projM11,
+            int winWidth,
+            int winHeight,
+            int worldWidth,
+            int worldHeight,
+            int padX,
+            int padY,
             float nearPlane,
             float farPlane,
-            Matrix4f pureProjection,
+            Matrix4f worldProjWithBob,
             double mcTotalDxAtCapture,
             double mcTotalDyAtCapture
     ) {
         this.frameIndex = frameIndex;
         this.captureNanos = captureNanos;
+        this.continuityEpoch = continuityEpoch;
         this.warpEligible = warpEligible;
+        this.hasSeparateOverlay = hasSeparateOverlay;
         this.yawDeg = yawDeg;
         this.pitchDeg = pitchDeg;
         this.rollDeg = rollDeg;
@@ -65,24 +87,42 @@ public final class FramePose {
         this.posY = posY;
         this.posZ = posZ;
         this.cameraRotation = new Quaternionf(cameraRotation);
-        this.projM00 = projM00;
-        this.projM11 = projM11;
+
+        this.winWidth = Math.max(1, winWidth);
+        this.winHeight = Math.max(1, winHeight);
+        this.worldWidth = Math.max(1, worldWidth);
+        this.worldHeight = Math.max(1, worldHeight);
+        this.padX = Math.max(0, padX);
+        this.padY = Math.max(0, padY);
+        this.scaleX = (float) this.worldWidth / (float) this.winWidth;
+        this.scaleY = (float) this.worldHeight / (float) this.winHeight;
+
         this.nearPlane = nearPlane;
         this.farPlane = farPlane;
-        this.pureProjection = new Matrix4f(pureProjection);
+
+        this.worldProjWithBob = new Matrix4f(worldProjWithBob);
+        this.invWorldProjWithBob = new Matrix4f(worldProjWithBob).invert();
+        // baseProjWithBob = diag(scaleX, scaleY, 1, 1) * worldProjWithBob
+        this.baseProjWithBob = new Matrix4f().scaling(this.scaleX, this.scaleY, 1.0f).mul(this.worldProjWithBob);
+        this.invBaseProjWithBob = new Matrix4f(this.baseProjWithBob).invert();
+
         this.mcTotalDxAtCapture = mcTotalDxAtCapture;
         this.mcTotalDyAtCapture = mcTotalDyAtCapture;
     }
 
-    public static FramePose passthrough(long frameIndex) {
+    public static FramePose passthrough(long frameIndex, int winW, int winH, long continuityEpoch) {
         return new FramePose(
                 frameIndex,
                 System.nanoTime(),
+                continuityEpoch,
+                false,
                 false,
                 0f, 0f, 0f,
                 0.0, 0.0, 0.0,
                 new Quaternionf(),
-                1.0f, 1.0f,
+                winW, winH,
+                winW, winH,
+                0, 0,
                 0.05f, 256.0f,
                 new Matrix4f().identity(),
                 0.0, 0.0

@@ -10,9 +10,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 
 /**
- * Runtime GLSL -> SPIR-V compiler using lwjgl-shaderc, with automatic disk extraction
+ * Runtime GLSL -> SPIR-V compiler using lwjgl-shaderc, with version-aware disk extraction
  * and hot-reload change detection (config/asyncwarp/shaders/<name>).
  */
 public final class ShaderCompiler {
@@ -27,28 +28,55 @@ public final class ShaderCompiler {
     }
 
     /**
-     * Ensures the default shader file exists on disk so developers can edit it live for hot reload.
+     * Ensures the shader file exists on disk and stays synchronized with mod upgrades while preserving
+     * manual developer edits for live hot-reload.
      */
     public Path ensureDiskShader(String fileName) {
         Path diskPath = diskShaderDir.resolve(fileName);
+        Path hashPath = diskShaderDir.resolve("." + fileName + ".bundled_sha256");
         try {
+            String bundled = readBundledResource(fileName);
+            if (bundled == null) {
+                return diskPath;
+            }
+            String bundledHash = sha256Hex(bundled);
+            Files.createDirectories(diskShaderDir);
+
+            boolean shouldWrite = false;
             if (!Files.exists(diskPath)) {
-                String bundled = readBundledResource(fileName);
-                if (bundled != null) {
-                    Files.createDirectories(diskShaderDir);
-                    Files.writeString(diskPath, bundled, StandardCharsets.UTF_8);
-                    log.info("[AsyncWarp][Shader] Extracted default shader to {}", diskPath);
+                shouldWrite = true;
+            } else if (!Files.exists(hashPath)) {
+                // Legacy extracted shader (no sidecar hash) -> refresh to bundled version
+                shouldWrite = true;
+            } else {
+                String lastBundledHash = Files.readString(hashPath, StandardCharsets.UTF_8).trim();
+                if (!bundledHash.equals(lastBundledHash)) {
+                    String diskContent = Files.readString(diskPath, StandardCharsets.UTF_8);
+                    String diskHash = sha256Hex(diskContent);
+                    // Only overwrite if user did not customize the previous bundled file
+                    if (diskHash.equals(lastBundledHash)) {
+                        shouldWrite = true;
+                    } else {
+                        log.info("[AsyncWarp][Shader] Keeping user-modified disk shader {} (bundled version updated).", fileName);
+                        Files.writeString(hashPath, bundledHash, StandardCharsets.UTF_8);
+                    }
                 }
             }
+
+            if (shouldWrite) {
+                Files.writeString(diskPath, bundled, StandardCharsets.UTF_8);
+                Files.writeString(hashPath, bundledHash, StandardCharsets.UTF_8);
+                log.info("[AsyncWarp][Shader] Extracted shader {} to {}", fileName, diskPath);
+            }
         } catch (IOException e) {
-            log.warn("[AsyncWarp][Shader] Could not extract {} to disk: {}", fileName, e.getMessage());
+            log.warn("[AsyncWarp][Shader] Could not sync {} to disk: {}", fileName, e.getMessage());
         }
         return diskPath;
     }
 
     public long getLastModifiedMillis(Path path) {
         try {
-            return Files.exists(path) ? Files.getLastModifiedTime(path).toMillis() : 0L;
+            return path != null && Files.exists(path) ? Files.getLastModifiedTime(path).toMillis() : 0L;
         } catch (IOException e) {
             return 0L;
         }
@@ -123,6 +151,20 @@ public final class ShaderCompiler {
         } catch (IOException e) {
             log.error("[AsyncWarp][Shader] Failed reading bundled resource {}", fileName, e);
             return null;
+        }
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(dig.length * 2);
+            for (byte b : dig) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(text.hashCode());
         }
     }
 }

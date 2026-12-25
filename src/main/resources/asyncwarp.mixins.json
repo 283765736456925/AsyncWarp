@@ -5,9 +5,12 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "GameRendererMixin",
+    "GlStateManagerMixin",
+    "LevelRendererMixin",
     "MinecraftMixin",
     "MouseHandlerMixin",
-    "RenderSystemMixin"
+    "RenderSystemMixin",
+    "ScreenshotMixin"
   ],
   "injectors": {
     "defaultRequire": 1

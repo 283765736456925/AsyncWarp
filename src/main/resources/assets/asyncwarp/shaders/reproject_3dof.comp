@@ -1,76 +1,84 @@
 #version 450
+// AsyncWarp Phase 2 - Fast Path: 1:1 Passthrough, Stationary Overscan Center-Crop, and Pure 3DoF + Hand/HUD Composite
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform sampler2D uSrcColor;
-layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uDstImage;
+layout(set = 0, binding = 0, std140) uniform WarpUniforms {
+    mat4 worldProj;
+    mat4 invWorldProj;
+    mat4 baseProj;
+    mat4 invBaseProj;
+    mat4 histWorldProj;
+    mat4 invHistWorldProj;
+    mat4 srcToCur;
+    mat4 curToSrc;
+    mat4 histToCur;
+    mat4 curToHist;
+    vec4 dims;      // x=outW, y=outH, z=worldW, w=worldH
+    vec4 params;    // x=padX, y=padY, z=nearPlane, w=farPlane
+    vec4 flags;     // x=hasSeparateOverlay, y=doWarp, z=hasHistory, w=usePushPull
+    vec4 histDims;  // x=histWorldW, y=histWorldH, z=splatOutW, w=splatOutH
+} ubo;
 
-// 96 bytes total (well within Vulkan's guaranteed 128-byte minimum push constant budget)
-layout(push_constant) uniform WarpPush {
-    // 3x3 rotation matrix stored in 3 vec4 columns: rotates ray from current camera space -> source camera space
-    vec4 rotCol0;
-    vec4 rotCol1;
-    vec4 rotCol2;
-    // x = outWidth, y = outHeight, z = srcWidth, w = srcHeight
-    vec4 dims;
-    // x = projM00, y = projM11, z = invProjM00, w = invProjM11
-    vec4 proj;
-    // x = warpActive (1.0 = 3DoF warp, 0.0 = exact 1:1 passthrough)
-    vec4 flags;
-} pc;
+layout(set = 0, binding = 1) uniform sampler2D uWorldColor;
+layout(set = 0, binding = 2) uniform sampler2D uOverlayColor;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uFinalOut;
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    int outW = int(pc.dims.x);
-    int outH = int(pc.dims.y);
+    int outW = int(ubo.dims.x);
+    int outH = int(ubo.dims.y);
     if (px.x >= outW || px.y >= outH) {
         return;
     }
 
-    int srcW = int(pc.dims.z);
-    int srcH = int(pc.dims.w);
+    // OpenGL row 0 is screen bottom; Vulkan row 0 is screen top
+    ivec2 overlayPx = ivec2(px.x, outH - 1 - px.y);
 
-    // Exact 1:1 lossless passthrough when stationary, in menus/screens, or warp disabled
-    if (pc.flags.x < 0.5) {
-        if (outW == srcW && outH == srcH) {
-            // OpenGL texture row 0 is screen bottom; Vulkan image row 0 is screen top
-            vec4 c = texelFetch(uSrcColor, ivec2(px.x, srcH - 1 - px.y), 0);
-            imageStore(uDstImage, px, vec4(c.rgb, 1.0));
-        } else {
-            vec2 uv = vec2((float(px.x) + 0.5) / pc.dims.x, 1.0 - (float(px.y) + 0.5) / pc.dims.y);
-            vec4 c = texture(uSrcColor, uv);
-            imageStore(uDstImage, px, vec4(c.rgb, 1.0));
+    // 1. Menus / Pause screen / Non-split passthrough: full frame lives directly in uOverlayColor
+    if (ubo.flags.x < 0.5) {
+        vec4 full = texelFetch(uOverlayColor, overlayPx, 0);
+        imageStore(uFinalOut, px, vec4(full.rgb, 1.0));
+        return;
+    }
+
+    vec4 overlay = texelFetch(uOverlayColor, overlayPx, 0);
+
+    // 2. Stationary in-world: exact 1:1 integer pixel center crop from Overscan world + crisp Hand/HUD composite
+    if (ubo.flags.y < 0.5) {
+        int worldW = int(ubo.dims.z);
+        int worldH = int(ubo.dims.w);
+        int padX = int(ubo.params.x);
+        int padY = int(ubo.params.y);
+        ivec2 srcPx = ivec2(
+            clamp(px.x + padX, 0, worldW - 1),
+            clamp(worldH - 1 - (px.y + padY), 0, worldH - 1)
+        );
+        vec3 worldRgb = texelFetch(uWorldColor, srcPx, 0).rgb;
+        vec3 finalRgb = overlay.rgb + worldRgb * (1.0 - overlay.a);
+        imageStore(uFinalOut, px, vec4(finalRgb, 1.0));
+        return;
+    }
+
+    // 3. Pure 3DoF rotation warp (with Overscan margins!) + crisp Hand/HUD composite
+    float ndcX = ((float(px.x) + 0.5) / ubo.dims.x) * 2.0 - 1.0;
+    float ndcY = 1.0 - ((float(px.y) + 0.5) / ubo.dims.y) * 2.0;
+
+    vec4 nearH = ubo.invBaseProj * vec4(ndcX, ndcY, -1.0, 1.0);
+    vec4 farH  = ubo.invBaseProj * vec4(ndcX, ndcY,  1.0, 1.0);
+    vec3 rayDir = (farH.xyz / farH.w) - (nearH.xyz / nearH.w);
+
+    vec3 dirSrc = mat3(ubo.curToSrc) * rayDir;
+    vec4 clipSrc = ubo.worldProj * vec4(dirSrc, 0.0);
+
+    vec3 worldRgb = vec3(0.0);
+    if (clipSrc.w > 1e-5) {
+        vec2 uvGl = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
+        if (uvGl.x >= 0.0 && uvGl.x <= 1.0 && uvGl.y >= 0.0 && uvGl.y <= 1.0) {
+            worldRgb = texture(uWorldColor, uvGl).rgb;
         }
-        return;
     }
 
-    // Vulkan top-left pixel -> OpenGL NDC (-1..+1, +Y up)
-    float ndcX = ((float(px.x) + 0.5) / pc.dims.x) * 2.0 - 1.0;
-    float ndcY = 1.0 - ((float(px.y) + 0.5) / pc.dims.y) * 2.0;
-
-    // Unproject current camera ray (right-handed -Z forward)
-    vec3 dirCur = vec3(ndcX * pc.proj.z, ndcY * pc.proj.w, -1.0);
-
-    // Rotate current camera ray into source frame's camera space
-    mat3 rotCurToSrc = mat3(pc.rotCol0.xyz, pc.rotCol1.xyz, pc.rotCol2.xyz);
-    vec3 dirSrc = rotCurToSrc * dirCur;
-
-    // Reject rays pointing behind source camera
-    if (dirSrc.z >= -1e-5) {
-        imageStore(uDstImage, px, vec4(0.0, 0.0, 0.0, 1.0));
-        return;
-    }
-
-    // Reproject into source frame's OpenGL NDC, then OpenGL UV (v=0 bottom, v=1 top)
-    vec2 ndcSrc = (dirSrc.xy / (-dirSrc.z)) * pc.proj.xy;
-    vec2 uvGl = ndcSrc * 0.5 + 0.5;
-
-    // Outside source FOV -> crisp black border (eliminated by Overscan in Phase 2)
-    if (uvGl.x < 0.0 || uvGl.x > 1.0 || uvGl.y < 0.0 || uvGl.y > 1.0) {
-        imageStore(uDstImage, px, vec4(0.0, 0.0, 0.0, 1.0));
-        return;
-    }
-
-    vec4 color = texture(uSrcColor, uvGl);
-    imageStore(uDstImage, px, vec4(color.rgb, 1.0));
+    vec3 finalRgb = overlay.rgb + worldRgb * (1.0 - overlay.a);
+    imageStore(uFinalOut, px, vec4(finalRgb, 1.0));
 }

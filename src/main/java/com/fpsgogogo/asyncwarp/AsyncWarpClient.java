@@ -23,6 +23,10 @@ import org.lwjgl.glfw.GLFW;
 public class AsyncWarpClient {
     private static final String KEY_CATEGORY = "key.categories.asyncwarp";
 
+    private static final KeyMapping KEY_CYCLE_MODE = new KeyMapping(
+            "key.asyncwarp.mode", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F6, KEY_CATEGORY);
+    private static final KeyMapping KEY_CYCLE_OVERSCAN = new KeyMapping(
+            "key.asyncwarp.overscan", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F7, KEY_CATEGORY);
     private static final KeyMapping KEY_TOGGLE_WARP = new KeyMapping(
             "key.asyncwarp.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F8, KEY_CATEGORY);
     private static final KeyMapping KEY_CYCLE_WORLD_CAP = new KeyMapping(
@@ -39,6 +43,8 @@ public class AsyncWarpClient {
     }
 
     private void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
+        event.register(KEY_CYCLE_MODE);
+        event.register(KEY_CYCLE_OVERSCAN);
         event.register(KEY_TOGGLE_WARP);
         event.register(KEY_CYCLE_WORLD_CAP);
         event.register(KEY_CYCLE_WARP_PACING);
@@ -66,13 +72,34 @@ public class AsyncWarpClient {
         Minecraft mc = Minecraft.getInstance();
         AsyncWarpConfig cfg = AsyncWarpConfig.get();
 
+        // Update 6DoF camera trajectory snapshot at exact end of every client tick (20Hz)
+        AsyncWarpController.get().onClientTickPost(mc);
+
+        while (KEY_CYCLE_MODE.consumeClick()) {
+            AsyncWarpConfig.ReprojectionMode mode = cfg.cycleReprojectionMode();
+            String label = switch (mode) {
+                case DOF_6 -> "6DoF (Rotation + Depth Parallax + Hole Fill)";
+                case DOF_3 -> "3DoF (Rotation Only)";
+                case OFF_PASSTHROUGH -> "1:1 Passthrough (No Warp)";
+            };
+            showStatus(mc, "Mode: " + label);
+        }
+        while (KEY_CYCLE_OVERSCAN.consumeClick()) {
+            int pct = cfg.cycleOverscanPercent();
+            showStatus(mc, "Overscan: " + (pct > 0 ? ("+" + pct + "%") : "OFF (0%)"));
+        }
         while (KEY_TOGGLE_WARP.consumeClick()) {
             boolean on = cfg.toggleEnabled();
-            showStatus(mc, "AsyncWarp: " + (on ? "ON (3DoF)" : "OFF (Vanilla GL)"));
+            String modeTag = switch (cfg.getReprojectionMode()) {
+                case DOF_6 -> "6DoF";
+                case DOF_3 -> "3DoF";
+                case OFF_PASSTHROUGH -> "Passthrough";
+            };
+            showStatus(mc, "AsyncWarp: " + (on ? ("ON (" + modeTag + ")") : "OFF (Vanilla GL)"));
         }
         while (KEY_CYCLE_WORLD_CAP.consumeClick()) {
             int cap = cfg.cycleArtificialWorldFpsCap();
-            showStatus(mc, "AsyncWarp Test World Cap: " + (cap > 0 ? cap + " FPS" : "OFF"));
+            showStatus(mc, "Test World Cap: " + (cap > 0 ? cap + " FPS (20Hz Ticks Active)" : "OFF"));
         }
         while (KEY_CYCLE_WARP_PACING.consumeClick()) {
             int cur = cfg.getTargetWarpFps();
@@ -88,7 +115,7 @@ public class AsyncWarpClient {
                 case -1 -> "Strict VSync (FIFO + PresentWait)";
                 default -> next + " FPS (MAILBOX)";
             };
-            showStatus(mc, "AsyncWarp Pacing: " + label);
+            showStatus(mc, "Warp Pacing: " + label);
         }
     }
 

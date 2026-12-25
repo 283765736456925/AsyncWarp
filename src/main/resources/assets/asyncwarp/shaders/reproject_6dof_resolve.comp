@@ -1,0 +1,176 @@
+#version 450
+// AsyncWarp Phase 2 - 6DoF Pass 2: Exact Backward Reprojection + Sky Separation + Layer 2 History 3D Backfill
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform WarpUniforms {
+    mat4 worldProj;
+    mat4 invWorldProj;
+    mat4 baseProj;
+    mat4 invBaseProj;
+    mat4 histWorldProj;
+    mat4 invHistWorldProj;
+    mat4 srcToCur;
+    mat4 curToSrc;
+    mat4 histToCur;
+    mat4 curToHist;
+    vec4 dims;      // x=outW, y=outH, z=worldW, w=worldH
+    vec4 params;    // x=padX, y=padY, z=nearPlane, w=farPlane
+    vec4 flags;     // x=hasSeparateOverlay, y=doWarp, z=hasHistory, w=usePushPull
+    vec4 histDims;  // x=histWorldW, y=histWorldH, z=splatOutW, w=splatOutH
+} ubo;
+
+layout(set = 0, binding = 1) uniform sampler2D uCurWorldColor;
+layout(set = 0, binding = 2) uniform sampler2D uCurWorldDepth;
+layout(set = 0, binding = 3) uniform sampler2D uHistWorldColor;
+layout(set = 0, binding = 4) uniform sampler2D uHistWorldDepth;
+layout(set = 0, binding = 5, r32ui) readonly uniform uimage2D uCurDepthMin;
+layout(set = 0, binding = 6, r32ui) readonly uniform uimage2D uHistDepthMin;
+layout(set = 0, binding = 7, rgba8) writeonly uniform image2D uWarpColor;
+layout(set = 0, binding = 8, r32f) writeonly uniform image2D uWarpDepth;
+
+float linearDepthFromSample(vec2 uvGl, float d, mat4 invProj) {
+    vec4 clip = vec4(uvGl * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+    vec4 viewH = invProj * clip;
+    return -(viewH.z / viewH.w);
+}
+
+bool tryBackwardSample(
+    vec3 pNear,
+    vec3 pFar,
+    float zCur,
+    mat4 curToFrame,
+    mat4 frameProj,
+    mat4 invFrameProj,
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    float relTol,
+    float absTol,
+    out vec3 outColor
+) {
+    float t = (-zCur - pNear.z) / (pFar.z - pNear.z);
+    vec3 pCur = mix(pNear, pFar, t);
+    vec3 pSrc = (curToFrame * vec4(pCur, 1.0)).xyz;
+    if (pSrc.z >= -0.02) {
+        return false;
+    }
+    vec4 clipSrc = frameProj * vec4(pSrc, 1.0);
+    if (clipSrc.w <= 1e-4) {
+        return false;
+    }
+    vec2 uvSrc = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
+    if (uvSrc.x < 0.0 || uvSrc.x > 1.0 || uvSrc.y < 0.0 || uvSrc.y > 1.0) {
+        return false;
+    }
+    float dSrc = texture(frameDepth, uvSrc).r;
+    if (dSrc >= 0.99999) {
+        return false;
+    }
+    float zExpected = -pSrc.z;
+    float zActual = linearDepthFromSample(uvSrc, dSrc, invFrameProj);
+    if (abs(zActual - zExpected) > relTol * zExpected + absTol) {
+        return false;
+    }
+    outColor = texture(frameColor, uvSrc).rgb;
+    return true;
+}
+
+bool trySkySample(
+    vec3 rayDir,
+    mat4 curToFrame,
+    mat4 frameProj,
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    out vec3 outColor
+) {
+    vec3 dirSrc = mat3(curToFrame) * rayDir;
+    vec4 clipSrc = frameProj * vec4(dirSrc, 0.0);
+    if (clipSrc.w <= 1e-5) {
+        return false;
+    }
+    vec2 uvSky = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
+    if (uvSky.x < 0.0 || uvSky.x > 1.0 || uvSky.y < 0.0 || uvSky.y > 1.0) {
+        return false;
+    }
+    float dSky = texture(frameDepth, uvSky).r;
+    if (dSky < 0.99999) {
+        return false;
+    }
+    outColor = texture(frameColor, uvSky).rgb;
+    return true;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int outW = int(ubo.dims.x);
+    int outH = int(ubo.dims.y);
+    if (px.x >= outW || px.y >= outH) {
+        return;
+    }
+
+    float ndcX = ((float(px.x) + 0.5) / ubo.dims.x) * 2.0 - 1.0;
+    float ndcY = 1.0 - ((float(px.y) + 0.5) / ubo.dims.y) * 2.0;
+
+    vec4 nearH = ubo.invBaseProj * vec4(ndcX, ndcY, -1.0, 1.0);
+    vec4 farH  = ubo.invBaseProj * vec4(ndcX, ndcY,  1.0, 1.0);
+    vec3 pNear = nearH.xyz / nearH.w;
+    vec3 pFar  = farH.xyz  / farH.w;
+    vec3 rayDir = pFar - pNear;
+
+    // -------------------------------------------------------------------------
+    // Layer 1: Exact Backward 6DoF Shading from Current Frame via Splat Z-Buffer
+    // -------------------------------------------------------------------------
+    uint zBits = imageLoad(uCurDepthMin, px).r;
+    if (zBits != 0xFFFFFFFFu) {
+        float zCur = uintBitsToFloat(zBits);
+        vec3 col;
+        if (tryBackwardSample(pNear, pFar, zCur, ubo.curToSrc, ubo.worldProj, ubo.invWorldProj,
+                uCurWorldColor, uCurWorldDepth, 0.06, 0.08, col)) {
+            imageStore(uWarpColor, px, vec4(col, 1.0));
+            imageStore(uWarpDepth, px, vec4(zCur, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sky Separation: Infinite-depth sky uses pure 3DoF rotation (zero parallax)
+    // Only fills when the source frame actually saw sky along this 3DoF direction!
+    // -------------------------------------------------------------------------
+    if (zBits == 0xFFFFFFFFu) {
+        vec3 skyCol;
+        if (trySkySample(rayDir, ubo.curToSrc, ubo.worldProj, uCurWorldColor, uCurWorldDepth, skyCol)) {
+            imageStore(uWarpColor, px, vec4(skyCol, 1.0));
+            imageStore(uWarpDepth, px, vec4(ubo.params.w, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Layer 2: History World Frame 3D Backfill (for disocclusion holes)
+    // -------------------------------------------------------------------------
+    if (ubo.flags.z > 0.5) {
+        ivec2 hPx = ivec2(px.x >> 1, px.y >> 1);
+        uint hzBits = imageLoad(uHistDepthMin, hPx).r;
+        if (hzBits != 0xFFFFFFFFu) {
+            float zHist = uintBitsToFloat(hzBits);
+            vec3 hCol;
+            if (tryBackwardSample(pNear, pFar, zHist, ubo.curToHist, ubo.histWorldProj, ubo.invHistWorldProj,
+                    uHistWorldColor, uHistWorldDepth, 0.09, 0.14, hCol)) {
+                imageStore(uWarpColor, px, vec4(hCol, 1.0));
+                imageStore(uWarpDepth, px, vec4(zHist, 0.0, 0.0, 0.0));
+                return;
+            }
+        }
+        // Check if history frame saw open sky behind a foreground occluder that just shifted away
+        vec3 hSky;
+        if (trySkySample(rayDir, ubo.curToHist, ubo.histWorldProj, uHistWorldColor, uHistWorldDepth, hSky)) {
+            imageStore(uWarpColor, px, vec4(hSky, 1.0));
+            imageStore(uWarpDepth, px, vec4(ubo.params.w, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
+
+    // Unfilled disocclusion hole -> Layer 3 Depth-Aware Push-Pull will fill from background
+    imageStore(uWarpColor, px, vec4(0.0, 0.0, 0.0, 0.0));
+    imageStore(uWarpDepth, px, vec4(0.0, 0.0, 0.0, 0.0));
+}
