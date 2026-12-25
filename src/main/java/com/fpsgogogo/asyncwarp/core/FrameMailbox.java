@@ -47,6 +47,7 @@ public final class FrameMailbox {
     private volatile SlotSet activeSet;
     private volatile int latestPublishedSlot = -1;
     private volatile int consumerBusySlot = -1;
+    private final java.util.concurrent.atomic.AtomicBoolean anyGlSemPending = new java.util.concurrent.atomic.AtomicBoolean(false);
     private int producerCursor = 0;
 
     // Telemetry
@@ -82,6 +83,7 @@ public final class FrameMailbox {
                 this.activeSet = null;
                 this.latestPublishedSlot = -1;
                 this.consumerBusySlot = -1;
+                this.anyGlSemPending.set(false);
             }
 
             int gen = generationCounter.incrementAndGet();
@@ -95,6 +97,7 @@ public final class FrameMailbox {
             this.activeSet = new SlotSet(gen, width, height, slots);
             this.latestPublishedSlot = -1;
             this.consumerBusySlot = -1;
+            this.anyGlSemPending.set(false);
             this.producerCursor = 0;
             log.info("[AsyncWarp][Mailbox] Allocated {} zero-copy RGBA8 slots at {}x{} (gen={})",
                     SLOT_COUNT, width, height, gen);
@@ -143,6 +146,13 @@ public final class FrameMailbox {
                 return false;
             }
 
+            // Guarantee at most 1 unconsumed external Win32 GL->VK semaphore at any moment.
+            // Prevents piling up multiple WDDM sync objects during swapchain creation or >165 FPS menus.
+            if (anyGlSemPending.get()) {
+                skippedBusyExports++;
+                return false;
+            }
+
             SharedFrameSlot chosen = pickFreeSlot(set);
             if (chosen == null) {
                 skippedBusyExports++;
@@ -187,6 +197,7 @@ public final class FrameMailbox {
             GL11.glFlush();
 
             chosen.glDoneSemPending.set(true);
+            this.anyGlSemPending.set(true);
             this.latestPublishedSlot = chosen.slotIndex;
             this.totalExportedFrames++;
             this.lastBlitMs = (System.nanoTime() - t0) / 1_000_000.0;
@@ -233,6 +244,10 @@ public final class FrameMailbox {
         }
         this.consumerBusySlot = idx;
         return set.slots[idx];
+    }
+
+    public void clearPendingFlag() {
+        this.anyGlSemPending.set(false);
     }
 
     public boolean hasPublishedFrame() {

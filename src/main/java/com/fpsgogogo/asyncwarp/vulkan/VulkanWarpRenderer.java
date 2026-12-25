@@ -125,7 +125,9 @@ public final class VulkanWarpRenderer {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean ready = new AtomicBoolean(false);
-    private final AtomicBoolean swapchainDirty = new AtomicBoolean(false);
+    private final AtomicBoolean overlayVisible = new AtomicBoolean(false);
+    private final AtomicInteger requestedSwapchainGen = new AtomicInteger(1);
+    private int appliedSwapchainGen = 0;
     private final AtomicInteger monitorRefreshHz = new AtomicInteger(165);
 
     private Thread thread;
@@ -275,7 +277,14 @@ public final class VulkanWarpRenderer {
     }
 
     public void markSwapchainDirty() {
-        swapchainDirty.set(true);
+        requestedSwapchainGen.incrementAndGet();
+    }
+
+    public void setOverlayVisible(boolean visible) {
+        boolean prev = overlayVisible.getAndSet(visible);
+        if (visible && !prev) {
+            requestedSwapchainGen.incrementAndGet();
+        }
     }
 
     public void setMonitorRefreshHz(int hz) {
@@ -902,7 +911,6 @@ public final class VulkanWarpRenderer {
                 createFallbackOutputImage(stack, w, h);
             }
 
-            swapchainDirty.set(false);
             log.info("[AsyncWarp][VK] Swapchain ready: {}x{}, {} images, format={}, mode={}, directStorage={}",
                     w, h, n, swapchainFormat, presentModeName(chosenPresentMode), directSwapchainStorage);
             return true;
@@ -1003,7 +1011,7 @@ public final class VulkanWarpRenderer {
 
         try {
             while (running.get()) {
-                if (!cfg.isEnabled() || !mailbox.hasPublishedFrame()) {
+                if (!cfg.isEnabled() || !overlayVisible.get() || !mailbox.hasPublishedFrame()) {
                     presentingLive = false;
                     lastPresentId = 0L;
                     sleepMillis(5);
@@ -1023,13 +1031,15 @@ public final class VulkanWarpRenderer {
                     }
                 }
 
-                // Recreate swapchain on first frame, resize, or target FPS mode toggle
-                if (swapchain == 0L || swapchainDirty.get() || cfg.getTargetWarpFps() != lastConfiguredTargetFps) {
+                // Recreate swapchain on first visible frame, resize, or target FPS mode toggle
+                int reqGen = requestedSwapchainGen.get();
+                if (swapchain == 0L || reqGen != appliedSwapchainGen || cfg.getTargetWarpFps() != lastConfiguredTargetFps) {
                     if (!recreateSwapchain()) {
                         presentingLive = false;
                         sleepMillis(16);
                         continue;
                     }
+                    appliedSwapchainGen = reqGen;
                     nextCustomPacingNanos = System.nanoTime();
                 }
 
@@ -1049,14 +1059,14 @@ public final class VulkanWarpRenderer {
                     int acqRes = KHRSwapchain.vkAcquireNextImageKHR(
                             device, swapchain, 100_000_000L, imageAvailableSem, VK10.VK_NULL_HANDLE, pImgIdx);
                     if (acqRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-                        swapchainDirty.set(true);
+                        markSwapchainDirty();
                         continue;
                     } else if (acqRes != VK10.VK_SUCCESS && acqRes != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
                         if (acqRes == VK10.VK_TIMEOUT) {
                             continue;
                         }
                         log.warn("[AsyncWarp][VK] vkAcquireNextImageKHR returned {}", acqRes);
-                        swapchainDirty.set(true);
+                        markSwapchainDirty();
                         continue;
                     }
                     imgIdx = pImgIdx.get(0);
@@ -1130,6 +1140,7 @@ public final class VulkanWarpRenderer {
                             waitCount++;
                         }
                     }
+                    mailbox.clearPendingFlag();
 
                     long tGpu0 = System.nanoTime();
                     recordAndSubmitWarp(slot, imgIdx, pushBuf, waitSems, waitStages, waitCount);
@@ -1164,7 +1175,7 @@ public final class VulkanWarpRenderer {
                 } finally {
                     if (!submitted) {
                         // In case we acquired an image before mailbox had a valid slot (rare resize race)
-                        swapchainDirty.set(true);
+                        markSwapchainDirty();
                     }
                     mailbox.unlockConsumerRead();
                 }
@@ -1378,10 +1389,10 @@ public final class VulkanWarpRenderer {
 
             int res = KHRSwapchain.vkQueuePresentKHR(presentQueue, presentInfo);
             if (res == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR || res == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-                swapchainDirty.set(true);
+                markSwapchainDirty();
             } else if (res != VK10.VK_SUCCESS) {
                 log.warn("[AsyncWarp][VK] vkQueuePresentKHR returned {}", res);
-                swapchainDirty.set(true);
+                markSwapchainDirty();
             } else if (presentWaitEnabled) {
                 lastPresentId = nextId;
             }

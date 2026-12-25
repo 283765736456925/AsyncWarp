@@ -204,6 +204,7 @@ public final class AsyncWarpController {
 
         // If disabled or minimized, hide Vulkan overlay and let vanilla GL present cleanly
         if (!cfg.isEnabled() || fbW <= 0 || fbH <= 0 || !vulkanRenderer.isReady()) {
+            vulkanRenderer.setOverlayVisible(false);
             overlayWindow.setVisible(false);
             pendingWorldPose = null;
             if (Boolean.getBoolean("asyncwarp.phase1SmokeTest") && !vulkanRenderer.isReady()) {
@@ -218,6 +219,12 @@ public final class AsyncWarpController {
             vulkanRenderer.setMonitorRefreshHz(Math.max(30, win.getRefreshRate()));
             vulkanRenderer.markSwapchainDirty();
         }
+
+        // Show child HWND FIRST before telling Vulkan to create its Swapchain (eliminates hidden-HWND WSI race!)
+        if (!overlayWindow.isVisible()) {
+            overlayWindow.setVisible(true);
+        }
+
         int srcW = mainTarget.width;
         int srcH = mainTarget.height;
         if (srcW > 0 && srcH > 0) {
@@ -235,10 +242,9 @@ public final class AsyncWarpController {
             mailbox.publishFromOpenGL(mainTarget.frameBufferId, srcW, srcH, pose);
         }
 
-        // Show click-through Vulkan overlay once the first real frame is in the mailbox
-        if (mailbox.hasPublishedFrame() && !overlayWindow.isVisible()) {
-            overlayWindow.setVisible(true);
-            vulkanRenderer.markSwapchainDirty();
+        // Notify Vulkan thread that the child HWND is visible & mailbox has a frame
+        if (mailbox.hasPublishedFrame()) {
+            vulkanRenderer.setOverlayVisible(true);
         }
 
         // Periodic telemetry log every 5 seconds for quantitative verification
