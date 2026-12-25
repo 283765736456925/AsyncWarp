@@ -103,15 +103,15 @@ public final class AsyncWarpConfig {
     }
 
     public void setOverscanPercent(int percent) {
-        this.overscanPercent = Math.max(0, Math.min(40, percent));
+        this.overscanPercent = Math.max(0, Math.min(50, percent));
     }
 
     public int cycleOverscanPercent() {
         int next = switch (this.overscanPercent) {
-            case 0 -> 15;
-            case 15 -> 25;
-            case 25 -> 30;
+            case 0 -> 20;
+            case 20 -> 30;
             case 30 -> 40;
+            case 40 -> 50;
             default -> 0;
         };
         this.overscanPercent = next;

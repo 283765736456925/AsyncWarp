@@ -1,5 +1,5 @@
 #version 450
-// AsyncWarp Phase 2 - 6DoF Pass 3b & Pass 4: Pyramid Push Hole Fill + Final Hand/2D HUD Composite
+// AsyncWarp Phase 2 - 6DoF Pass 3b & Pass 4: Depth-Aware Halo-Free Pyramid Push + Final Hand/2D HUD Composite
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -8,11 +8,69 @@ layout(set = 0, binding = 1) uniform sampler2D uOverlayColor;
 layout(set = 0, binding = 2, rgba16f) uniform image2D uFinePyrColor; // read-write for intermediate push passes
 layout(set = 0, binding = 3, rgba8) readonly uniform image2D uFullWarpColor;
 layout(set = 0, binding = 4, rgba8) writeonly uniform image2D uFinalOut;
+layout(set = 0, binding = 5) uniform sampler2D uCoarseDepth;
+layout(set = 0, binding = 6, r32f) uniform image2D uFinePyrDepth;
 
 layout(push_constant) uniform PushParams {
     // x = dstW, y = dstH, z = mode (0=intermediate pyramid push, 1=final composite with push-pull, 2=final composite black holes)
     ivec4 info;
 } pc;
+
+// 4-tap depth-aware background-weighted filter: eliminates foreground dark halos around silhouettes!
+bool sampleBackgroundFiltered(vec2 uv, out vec3 outRgb, out float outDepth) {
+    ivec2 cSize = textureSize(uCoarseColor, 0);
+    vec2 fc = uv * vec2(cSize) - 0.5;
+    ivec2 c0 = ivec2(floor(fc));
+    vec2 f = clamp(fc - vec2(c0), 0.0, 1.0);
+    float bw[4] = float[4](
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y
+    );
+
+    vec4 cols[4];
+    float deps[4];
+    float maxZ = 0.0;
+    int validCount = 0;
+
+    for (int i = 0; i < 4; i++) {
+        ivec2 sp = clamp(c0 + ivec2(i & 1, i >> 1), ivec2(0), cSize - 1);
+        cols[i] = texelFetch(uCoarseColor, sp, 0);
+        deps[i] = texelFetch(uCoarseDepth, sp, 0).r;
+        if (cols[i].a > 0.001) {
+            maxZ = max(maxZ, deps[i]);
+            validCount++;
+        }
+    }
+
+    if (validCount == 0) {
+        outRgb = vec3(0.0);
+        outDepth = 0.0;
+        return false;
+    }
+
+    vec3 sumRgb = vec3(0.0);
+    float sumW = 0.0;
+    float denom = max(maxZ, 0.25);
+    for (int i = 0; i < 4; i++) {
+        if (cols[i].a > 0.001) {
+            float relDiff = max(0.0, maxZ - deps[i]) / denom;
+            float w = max(bw[i], 0.02) * cols[i].a * exp(-12.0 * relDiff);
+            sumRgb += (cols[i].rgb / cols[i].a) * w;
+            sumW += w;
+        }
+    }
+
+    if (sumW > 1e-6) {
+        outRgb = sumRgb / sumW;
+        outDepth = maxZ;
+        return true;
+    }
+    outRgb = vec3(0.0);
+    outDepth = 0.0;
+    return false;
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -25,25 +83,28 @@ void main() {
 
     vec2 uv = (vec2(px) + 0.5) / vec2(float(dstW), float(dstH));
 
-    // Mode 0: Intermediate pyramid level push (fill holes in uFinePyrColor from uCoarseColor)
+    // Mode 0: Intermediate pyramid level push (fill holes in uFinePyrColor/Depth using depth-aware coarse filter)
     if (mode == 0) {
         vec4 fine = imageLoad(uFinePyrColor, px);
         if (fine.a < 0.5) {
-            vec4 coarse = texture(uCoarseColor, uv);
-            if (coarse.a > 0.001) {
-                imageStore(uFinePyrColor, px, vec4(coarse.rgb / coarse.a, 1.0));
+            vec3 fillRgb;
+            float fillZ;
+            if (sampleBackgroundFiltered(uv, fillRgb, fillZ)) {
+                imageStore(uFinePyrColor, px, vec4(fillRgb, 1.0));
+                imageStore(uFinePyrDepth, px, vec4(fillZ, 0.0, 0.0, 0.0));
             }
         }
         return;
     }
 
-    // Mode 1/2: Final full-resolution hole apply + crisp unwarped Hand/2D HUD premultiplied composite
+    // Mode 1/2: Final full-resolution halo-free hole fill + crisp unwarped Hand/2D HUD premultiplied composite
     vec4 warped = imageLoad(uFullWarpColor, px);
     vec3 worldRgb = warped.rgb;
     if (warped.a < 0.5) {
         if (mode == 1) {
-            vec4 fill = texture(uCoarseColor, uv);
-            worldRgb = fill.a > 0.001 ? (fill.rgb / fill.a) : vec3(0.0);
+            vec3 fillRgb;
+            float fillZ;
+            worldRgb = sampleBackgroundFiltered(uv, fillRgb, fillZ) ? fillRgb : vec3(0.0);
         } else {
             worldRgb = vec3(0.0);
         }

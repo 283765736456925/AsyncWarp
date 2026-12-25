@@ -72,6 +72,7 @@ public final class RawInputMouseTracker {
 
     private Thread thread;
     private volatile long msgHwnd = 0L;
+    private volatile CountDownLatch releaseAckLatch = null;
 
     public RawInputMouseTracker(Logger log) {
         this.log = log;
@@ -133,6 +134,10 @@ public final class RawInputMouseTracker {
             }
             if (uMsg == WM_APP_RELEASE_RAW) {
                 registerMouseDevice(0L, false);
+                CountDownLatch latch = this.releaseAckLatch;
+                if (latch != null) {
+                    latch.countDown();
+                }
                 return 0L;
             }
             if (uMsg == User32.WM_CLOSE) {
@@ -262,7 +267,18 @@ public final class RawInputMouseTracker {
             resetCounters();
             long hwnd = this.msgHwnd;
             if (hwnd != 0L) {
+                // Wait synchronously until AsyncWarp-RawInput executes RIDEV_REMOVE so it NEVER
+                // races with and unregisters GLFW's subsequent RegisterRawInputDevices call!
+                CountDownLatch ack = new CountDownLatch(1);
+                this.releaseAckLatch = ack;
                 User32.PostMessage(hwnd, WM_APP_RELEASE_RAW, 0L, 0L);
+                try {
+                    ack.await(100, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    this.releaseAckLatch = null;
+                }
             }
             return true;
         }

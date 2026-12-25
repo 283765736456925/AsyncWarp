@@ -28,6 +28,9 @@ public abstract class MinecraftMixin {
     @Final
     private DeltaTracker.Timer timer;
 
+    @Shadow
+    private int frames;
+
     /**
      * Transparently redirects mc.getMainRenderTarget() to OverscanWorldTarget during 3D world rendering.
      */
@@ -96,6 +99,8 @@ public abstract class MinecraftMixin {
     private boolean asyncwarp$pollEventsOnSkippedWorldLoop(Window win) {
         AsyncWarpController controller = AsyncWarpController.get();
         if (controller.wasWorldRenderSkippedThisLoop()) {
+            // Cancel Minecraft's `this.frames++` later in runTick so F3 top-left FPS shows true world FPS (10/20/30)
+            this.frames--;
             // Keep GLFW keyboard/mouse/window events responsive at ~500Hz while waiting for next capped world frame
             GLFW.glfwPollEvents();
             LockSupport.parkNanos(1_500_000L);

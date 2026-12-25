@@ -13,6 +13,7 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import org.joml.Matrix4f;
+import org.lwjgl.glfw.GLFW;
 import org.lwjgl.opengl.EXTMemoryObject;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
@@ -253,7 +254,18 @@ public final class AsyncWarpController {
 
         if (!initialized || shutDown) return;
         AsyncWarpConfig cfg = AsyncWarpConfig.get();
-        if (!cfg.isEnabled() || !vulkanRenderer.isReady()) return;
+        Window win = mc.getWindow();
+        int winW = win.getWidth();
+        int winH = win.getHeight();
+
+        // CRITICAL: Always restore LevelRenderer's internal targets (entityTarget / transparencyChain)
+        // back to native window size when AsyncWarp is toggled OFF (F8) or not eligible!
+        // Otherwise LevelRenderer's entityTarget.clear() resets glViewport to overscan dims mid-frame,
+        // shifting entities (e.g. salmon) and translucent water up/right by the overscan scale!
+        if (!cfg.isEnabled() || !vulkanRenderer.isReady()) {
+            ensureLevelRendererSize(mc, winW, winH);
+            return;
+        }
 
         // Only use split Overscan + Overlay during active first-person in-world gameplay with no GUI screen/overlay
         boolean eligible = mc.level != null
@@ -264,13 +276,10 @@ public final class AsyncWarpController {
                 && !hasActivePostEffect
                 && !Minecraft.useShaderTransparency();
         if (!eligible) {
-            ensureLevelRendererSize(mc, mc.getWindow().getWidth(), mc.getWindow().getHeight());
+            ensureLevelRendererSize(mc, winW, winH);
             return;
         }
 
-        Window win = mc.getWindow();
-        int winW = win.getWidth();
-        int winH = win.getHeight();
         if (winW <= 0 || winH <= 0) return;
 
         int overscanPct = cfg.getOverscanPercent();
@@ -477,7 +486,16 @@ public final class AsyncWarpController {
                 mc.options.smoothCamera
         );
         if (justReleased && mc.mouseHandler.isMouseGrabbed()) {
-            win.updateRawMouseInput(mc.options.rawMouseInput().get());
+            // RawInputMouseTracker synchronously completed RIDEV_REMOVE.
+            // Toggle GLFW_RAW_MOUSE_MOTION FALSE->TRUE so GLFW bypasses its cached boolean and re-claims WM_INPUT!
+            long winPtr = win.getWindow();
+            if (mc.options.rawMouseInput().get() && GLFW.glfwRawMouseMotionSupported()) {
+                GLFW.glfwSetInputMode(winPtr, GLFW.GLFW_RAW_MOUSE_MOTION, GLFW.GLFW_FALSE);
+                GLFW.glfwSetInputMode(winPtr, GLFW.GLFW_RAW_MOUSE_MOTION, GLFW.GLFW_TRUE);
+            } else {
+                win.updateRawMouseInput(false);
+            }
+            mc.mouseHandler.setIgnoreFirstMove();
         }
 
         // Track actual rendered world FPS
@@ -491,6 +509,7 @@ public final class AsyncWarpController {
         }
 
         if (!cfg.isEnabled() || fbW <= 0 || fbH <= 0 || !vulkanRenderer.isReady()) {
+            ensureLevelRendererSize(mc, fbW, fbH);
             vulkanRenderer.setOverlayVisible(false);
             overlayWindow.setVisible(false);
             pendingWorldPose = null;
@@ -801,7 +820,7 @@ public final class AsyncWarpController {
      * Guarantees 1:1 exact integer pixel mapping in the center winW x winH region when stationary!
      */
     public static int[] computeOverscanDims(int winW, int winH, int overscanPercent) {
-        int pct = Math.max(0, Math.min(40, overscanPercent));
+        int pct = Math.max(0, Math.min(50, overscanPercent));
         if (pct == 0) {
             return new int[]{winW, winH, 0, 0};
         }

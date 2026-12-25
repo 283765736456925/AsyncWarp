@@ -122,7 +122,7 @@ public final class VulkanWarpRenderer {
 
     private static final int UBO_SIZE_BYTES = 704; // 10 x mat4 (640B) + 4 x vec4 (64B)
     private static final int PUSH_16_BYTES = 16;   // ivec4
-    private static final int PYR_LEVELS = 5;       // 1/2, 1/4, 1/8, 1/16, 1/32
+    private static final int PYR_LEVELS = 7;       // 1/2 .. 1/128 (fills wide out-of-overscan flicks smoothly)
 
     static {
         Integer cur = Configuration.STACK_SIZE.get();
@@ -696,12 +696,14 @@ public final class VulkanWarpRenderer {
             });
             pullPipeLayout = createPipeLayout(stack, pullDsl, PUSH_16_BYTES);
 
-            // 5. Push/Composite layout: 0=coarseColor(sampler), 1=overlayColor(sampler), 2=finePyr(storage), 3=fullWarp(storage), 4=finalOut(storage) + 16B push
+            // 5. Push/Composite layout: 0=coarseColor, 1=overlayColor, 2=finePyrColor, 3=fullWarp, 4=finalOut, 5=coarseDepth, 6=finePyrDepth + 16B push
             pushDsl = createDsl(stack, new int[]{
                     VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
             });
             pushPipeLayout = createPipeLayout(stack, pushDsl, PUSH_16_BYTES);
@@ -715,14 +717,14 @@ public final class VulkanWarpRenderer {
                 }
             }
 
-            // Descriptor pool for all 14 sets
+            // Descriptor pool for all 18 sets (4 core + 7 pull + 6 push + 1 final)
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(3, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(8);
-            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(32);
-            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(40);
+            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(48);
+            poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(64);
             VkDescriptorPoolCreateInfo dpCi = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
-                    .maxSets(16)
+                    .maxSets(24)
                     .pPoolSizes(poolSizes);
             LongBuffer pDp = stack.mallocLong(1);
             checkVk(VK10.vkCreateDescriptorPool(device, dpCi, null, pDp), "vkCreateDescriptorPool");
@@ -1082,21 +1084,24 @@ public final class VulkanWarpRenderer {
             writeStorageImage(stack, pullDs[i], 3, pyrDepth[i].view);
         }
 
-        // Static bindings for 4 Intermediate Push pyramid descriptor sets (lvl 3 -> 2 -> 1 -> 0)
-        // Binding 0=coarseColor(linear), 1=dummy overlay (unused in mode 0), 2=finePyr, 3=warpColor(unused), 4=finalOut(unused)
+        // Static bindings for Intermediate Push pyramid descriptor sets (lvl PYR_LEVELS-2 -> 0)
         for (int i = 0; i < PYR_LEVELS - 1; i++) {
-            writeCombinedSampler(stack, pushDs[i], 0, linearSampler, pyrColor[i + 1].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            writeCombinedSampler(stack, pushDs[i], 0, nearestSampler, pyrColor[i + 1].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             writeCombinedSampler(stack, pushDs[i], 1, nearestSampler, warpColorImg.view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             writeStorageImage(stack, pushDs[i], 2, pyrColor[i].view);
             writeStorageImage(stack, pushDs[i], 3, warpColorImg.view);
             writeStorageImage(stack, pushDs[i], 4, finalOutImg.view);
+            writeCombinedSampler(stack, pushDs[i], 5, nearestSampler, pyrDepth[i + 1].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            writeStorageImage(stack, pushDs[i], 6, pyrDepth[i].view);
         }
 
         // Static bindings for Final Composite descriptor set (overlay binding 1 updated per frame)
-        writeCombinedSampler(stack, finalCompositeDs, 0, linearSampler, pyrColor[0].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        writeCombinedSampler(stack, finalCompositeDs, 0, nearestSampler, pyrColor[0].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         writeStorageImage(stack, finalCompositeDs, 2, pyrColor[PYR_LEVELS - 1].view);
         writeStorageImage(stack, finalCompositeDs, 3, warpColorImg.view);
         writeStorageImage(stack, finalCompositeDs, 4, finalOutImg.view);
+        writeCombinedSampler(stack, finalCompositeDs, 5, nearestSampler, pyrDepth[0].view, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        writeStorageImage(stack, finalCompositeDs, 6, pyrDepth[PYR_LEVELS - 1].view);
     }
 
     private void createGpuImage(MemoryStack stack, GpuImage out, int w, int h, int format, int usage) {
@@ -1206,6 +1211,8 @@ public final class VulkanWarpRenderer {
                 sleepMillis(5);
                 lastFrameEndNanos = System.nanoTime();
                 nextCustomPacingNanos = lastFrameEndNanos;
+                fpsWindowStart = lastFrameEndNanos;
+                fpsWindowFrames = 0L;
                 continue;
             }
 
@@ -1334,7 +1341,9 @@ public final class VulkanWarpRenderer {
                 boolean rotating = allowWarp && (Math.abs(dYaw) > 1e-4f || Math.abs(dPitch) > 1e-4f);
                 boolean translating = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
                         && curSlot.hasDepth && posDeltaLen > 1e-4f;
-                boolean runFull6DoF = translating;
+                boolean extremeFlick = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
+                        && curSlot.hasDepth && (Math.abs(dYaw) > 6.5f || Math.abs(dPitch) > 6.5f);
+                boolean runFull6DoF = translating || extremeFlick;
 
                 if (rotating || translating) {
                     float curYaw = pose.yawDeg + dYaw;
@@ -1769,8 +1778,12 @@ public final class VulkanWarpRenderer {
                 VK10.vkCmdDispatch(computeCmdBuf, divCeil(dstC.width, 16), divCeil(dstC.height, 16), 1);
             }
 
-            // Transition coarsest level to SHADER_READ_ONLY_OPTIMAL for push upsampling
+            // Transition coarsest level color + depth to SHADER_READ_ONLY_OPTIMAL for push upsampling
             cmdImageBarrier(stack, computeCmdBuf, pyrColor[PYR_LEVELS - 1].image,
+                    VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrDepth[PYR_LEVELS - 1].image,
                     VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -1778,27 +1791,34 @@ public final class VulkanWarpRenderer {
             // Push upsample from coarsest (PYR_LEVELS-2) down to level 0
             VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeline);
             for (int lvl = PYR_LEVELS - 2; lvl >= 0; lvl--) {
-                GpuImage fine = pyrColor[lvl];
-                // Fine was SHADER_READ_ONLY_OPTIMAL from pull -> transition back to GENERAL for read-modify-write
-                cmdImageBarrier(stack, computeCmdBuf, fine.image,
+                GpuImage fineC = pyrColor[lvl];
+                GpuImage fineD = pyrDepth[lvl];
+                cmdImageBarrier(stack, computeCmdBuf, fineC.image,
+                        VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                cmdImageBarrier(stack, computeCmdBuf, fineD.image,
                         VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
                         VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
                         VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
                 VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeLayout, 0,
                         stack.longs(pushDs[lvl]), null);
-                push4.put(0, fine.width).put(1, fine.height).put(2, 0).put(3, 0);
+                push4.put(0, fineC.width).put(1, fineC.height).put(2, 0).put(3, 0);
                 VK10.vkCmdPushConstants(computeCmdBuf, pushPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
-                VK10.vkCmdDispatch(computeCmdBuf, divCeil(fine.width, 16), divCeil(fine.height, 16), 1);
+                VK10.vkCmdDispatch(computeCmdBuf, divCeil(fineC.width, 16), divCeil(fineC.height, 16), 1);
 
-                // Transition filled fine level to SHADER_READ_ONLY_OPTIMAL for next finer level / final composite
-                cmdImageBarrier(stack, computeCmdBuf, fine.image,
+                cmdImageBarrier(stack, computeCmdBuf, fineC.image,
+                        VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                        VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                cmdImageBarrier(stack, computeCmdBuf, fineD.image,
                         VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
                         VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             }
 
-            // Transition full-res warpColorImg and unused coarsest pyr level back to GENERAL
+            // Transition full-res warpColorImg and unused coarsest pyr color+depth back to GENERAL
             cmdImageBarrier(stack, computeCmdBuf, warpColorImg.image,
                     VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
@@ -1807,8 +1827,11 @@ public final class VulkanWarpRenderer {
                     VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
                     VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrDepth[PYR_LEVELS - 1].image,
+                    VK10.VK_ACCESS_SHADER_READ_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         } else {
-            // No push-pull: warpColorImg is already GENERAL, just barrier write->read and ensure pyrColor[0]/coarsest are valid layouts
             cmdImageBarrier(stack, computeCmdBuf, warpColorImg.image,
                     VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
@@ -1817,7 +1840,15 @@ public final class VulkanWarpRenderer {
                     0, VK10.VK_ACCESS_SHADER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrDepth[0].image,
+                    0, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             cmdImageBarrier(stack, computeCmdBuf, pyrColor[PYR_LEVELS - 1].image,
+                    0, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, pyrDepth[PYR_LEVELS - 1].image,
                     0, VK10.VK_ACCESS_SHADER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
                     VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
