@@ -979,19 +979,26 @@ public final class VulkanWarpRenderer {
         checkVk(KHRSurface.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, cnt, modes),
                 "vkGetPhysicalDeviceSurfacePresentModesKHR(list)");
 
+        StringBuilder modeList = new StringBuilder();
         boolean hasMailbox = false;
         boolean hasImmediate = false;
         for (int i = 0; i < modes.capacity(); i++) {
             int m = modes.get(i);
+            if (i > 0) modeList.append(',');
+            modeList.append(presentModeName(m));
             if (m == KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR) hasMailbox = true;
             if (m == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR) hasImmediate = true;
         }
+        log.info("[AsyncWarp][VK] Surface supported present modes: [{}]", modeList);
 
-        if (targetFps == 0) {
+        // targetFps == -1 => explicit VSync FIFO+PresentWait
+        // targetFps == 0  => Auto monitor Hz (prefer MAILBOX paced to monitor Hz so 2560x1440 never halves to 82.5Hz!)
+        // targetFps > 0   => Custom 1..1000 FPS (prefer MAILBOX -> IMMEDIATE -> FIFO)
+        if (targetFps < 0) {
             return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
         }
         if (hasMailbox) return KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR;
-        if (hasImmediate) return KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (targetFps > 0 && hasImmediate) return KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
         return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
     }
 
@@ -1045,9 +1052,9 @@ public final class VulkanWarpRenderer {
 
                 // 1. Frame pacing BEFORE sampling freshest mouse input (late-latch!)
                 paceBeforeWarp(cfg, nextCustomPacingNanos);
-                int targetFps = cfg.getTargetWarpFps();
-                if (targetFps > 0) {
-                    long periodNs = Math.round(1_000_000_000.0 / targetFps);
+                int effectiveTargetFps = resolveEffectivePacingFps(cfg);
+                if (effectiveTargetFps > 0) {
+                    long periodNs = Math.round(1_000_000_000.0 / effectiveTargetFps);
                     long tNow = System.nanoTime();
                     nextCustomPacingNanos = Math.max(tNow, nextCustomPacingNanos + periodNs);
                 }
@@ -1086,7 +1093,7 @@ public final class VulkanWarpRenderer {
                     FramePose pose = slot.pose;
                     boolean doWarp = pose.warpEligible
                             && cfg.getReprojectionMode() == AsyncWarpConfig.ReprojectionMode.DOF_3
-                            && rawInput.isTrackingActive();
+                            && rawInput.isClaimed();
 
                     float dYaw = 0.0f;
                     float dPitch = 0.0f;
@@ -1185,24 +1192,32 @@ public final class VulkanWarpRenderer {
         }
     }
 
+    private int resolveEffectivePacingFps(AsyncWarpConfig cfg) {
+        int configured = cfg.getTargetWarpFps();
+        if (configured > 0) return configured;
+        if (configured == 0 && activePresentMode != KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
+            // Auto-pace MAILBOX to monitor refresh rate (e.g. 165Hz) for locked refresh without half-rate FIFO stalls
+            return Math.max(60, monitorRefreshHz.get());
+        }
+        return 0; // FIFO hardware VSync pacing
+    }
+
     private void paceBeforeWarp(AsyncWarpConfig cfg, long nextCustomTargetNanos) {
-        int targetFps = cfg.getTargetWarpFps();
-        if (targetFps == 0) {
-            // VSync FIFO mode: wait for previous present to scan out, then late-latch sleep
+        int effectiveFps = resolveEffectivePacingFps(cfg);
+        if (effectiveFps == 0) {
+            // Explicit FIFO VSync mode: wait for previous present to scan out
             if (presentWaitEnabled && lastPresentId > 0L && swapchain != 0L) {
                 int wRes = KHRPresentWait.vkWaitForPresentKHR(device, swapchain, lastPresentId, 50_000_000L);
                 long vblankNow = System.nanoTime();
                 if (wRes == VK10.VK_SUCCESS) {
                     if (lastVblankNanos > 0L) {
                         long dt = vblankNow - lastVblankNanos;
-                        // Filter valid single-refresh intervals (between 2ms and 40ms)
                         if (dt > 2_000_000L && dt < 40_000_000L) {
                             ewmaRefreshPeriodNs = ewmaRefreshPeriodNs * 0.92 + dt * 0.08;
                         }
                     }
                     lastVblankNanos = vblankNow;
 
-                    // Optional late-latch delay (only when lateLatchLeadMs > 0); guards against missing DWM VBlank
                     double leadMs = cfg.getLateLatchLeadMs();
                     if (leadMs > 0.05) {
                         double periodNs = Math.min(ewmaRefreshPeriodNs, 1_000_000_000.0 / Math.max(30, monitorRefreshHz.get()));
@@ -1215,7 +1230,7 @@ public final class VulkanWarpRenderer {
                 }
             }
         } else {
-            // Custom 1..1000 FPS pacing
+            // MAILBOX / IMMEDIATE precision frame pacing
             preciseSleepUntil(nextCustomTargetNanos);
         }
     }

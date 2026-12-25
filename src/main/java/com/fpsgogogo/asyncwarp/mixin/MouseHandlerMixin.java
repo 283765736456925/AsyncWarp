@@ -16,9 +16,41 @@ public abstract class MouseHandlerMixin {
     @Shadow
     private double accumulatedDY;
 
+    @Shadow
+    private double xpos;
+
+    @Shadow
+    private double ypos;
+
+    @Shadow
+    private boolean mouseGrabbed;
+
+    /**
+     * While AsyncWarp owns Win32 WM_INPUT on its dedicated 1000Hz thread, ignore GLFW's cursor deltas
+     * during grabbed gameplay so Minecraft and Vulkan both consume the EXACT SAME raw hardware stream
+     * with zero double-counting or drift.
+     */
+    @Inject(method = "onMove", at = @At("HEAD"), cancellable = true)
+    private void asyncwarp$suppressGlfwDeltaWhileClaimed(long windowPointer, double xpos, double ypos, CallbackInfo ci) {
+        if (this.mouseGrabbed && AsyncWarpController.get().isRawMouseClaimed()) {
+            this.xpos = xpos;
+            this.ypos = ypos;
+            ci.cancel();
+        }
+    }
+
+    /**
+     * Right before turnPlayer(), feed the exact accumulated hardware counts from our 1000Hz RawInput thread
+     * directly into MC's accumulatedDX/DY.
+     */
     @Inject(method = "turnPlayer", at = @At("HEAD"))
-    private void asyncwarp$onTurnPlayer(double movementTime, CallbackInfo ci) {
-        AsyncWarpController.get().onMcTurnPlayer(this.accumulatedDX, this.accumulatedDY);
+    private void asyncwarp$feedRawMouseToTurnPlayer(double movementTime, CallbackInfo ci) {
+        AsyncWarpController ctrl = AsyncWarpController.get();
+        if (ctrl.isRawMouseClaimed()) {
+            long[] dxDy = ctrl.drainRawMouseForMc();
+            this.accumulatedDX = (double) dxDy[0];
+            this.accumulatedDY = (double) dxDy[1];
+        }
     }
 
     @Inject(method = "grabMouse", at = @At("TAIL"))

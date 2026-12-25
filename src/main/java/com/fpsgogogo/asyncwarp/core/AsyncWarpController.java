@@ -146,16 +146,25 @@ public final class AsyncWarpController {
         );
     }
 
-    /** Called by MouseHandlerMixin right as MC consumes accumulatedDX/DY in turnPlayer(). */
-    public void onMcTurnPlayer(double accumulatedDx, double accumulatedDy) {
-        if (rawInput != null) {
-            rawInput.onMcMouseConsumed(accumulatedDx, accumulatedDy);
-        }
+    private final long[] scratchMcDxDy = new long[2];
+
+    /** Returns true while AsyncWarp's dedicated 1000Hz thread owns Win32 WM_INPUT mouse delivery. */
+    public boolean isRawMouseClaimed() {
+        return initialized && !shutDown && rawInput != null && rawInput.isClaimed();
+    }
+
+    /** Drains exact hardware raw mouse deltas into MC's MouseHandler.turnPlayer(). */
+    public long[] drainRawMouseForMc() {
+        rawInput.drainForMinecraft(scratchMcDxDy);
+        return scratchMcDxDy;
     }
 
     public void onMouseGrabChanged(boolean grabbed) {
-        if (rawInput != null) {
-            rawInput.resetCounters();
+        if (rawInput == null) return;
+        if (grabbed) {
+            rawInput.reclaimAfterGrab();
+        } else {
+            rawInput.updateState(false, 0.5, false, false, false);
         }
     }
 
@@ -183,14 +192,17 @@ public final class AsyncWarpController {
                 && mc.isWindowActive()
                 && !mc.gameRenderer.getMainCamera().isDetached();
         boolean scoping = mc.player != null && mc.options.getCameraType().isFirstPerson() && mc.player.isScoping();
-        rawInput.updateState(
+        boolean justReleased = rawInput.updateState(
                 warpTracking,
                 mc.options.sensitivity().get(),
                 mc.options.invertYMouse().get(),
                 scoping,
-                mc.options.smoothCamera,
-                mc.options.rawMouseInput().get()
+                mc.options.smoothCamera
         );
+        if (justReleased && mc.mouseHandler.isMouseGrabbed()) {
+            // User toggled AsyncWarp OFF mid-game while mouse is grabbed -> restore GLFW raw input cleanly
+            win.updateRawMouseInput(mc.options.rawMouseInput().get());
+        }
 
         // Track world render FPS
         frameCounter++;
@@ -311,9 +323,11 @@ public final class AsyncWarpController {
             return;
         }
         String capStr = cfg.getArtificialWorldFpsCap() > 0 ? (cfg.getArtificialWorldFpsCap() + " FPS cap") : "OFF";
-        String targetStr = cfg.getTargetWarpFps() == 0
-                ? ("VSync (" + vulkanRenderer.getActivePresentModeName() + (vulkanRenderer.isPresentWaitEnabled() ? "+PresentWait" : "") + ")")
-                : (cfg.getTargetWarpFps() + " FPS (" + vulkanRenderer.getActivePresentModeName() + ")");
+        String targetStr = switch (cfg.getTargetWarpFps()) {
+            case -1 -> "FIFO VSync" + (vulkanRenderer.isPresentWaitEnabled() ? "+PresentWait" : "");
+            case 0 -> "Auto (" + vulkanRenderer.getActivePresentModeName() + ")";
+            default -> cfg.getTargetWarpFps() + " FPS (" + vulkanRenderer.getActivePresentModeName() + ")";
+        };
 
         lines.add(String.format(Locale.ROOT,
                 "[AsyncWarp] %s | 3DoF | %s (%s)",

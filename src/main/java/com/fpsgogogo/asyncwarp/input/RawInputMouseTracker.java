@@ -16,21 +16,30 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Dedicated high-frequency Win32 Raw Input (WM_INPUT) mouse tracker.
+ * Dedicated high-frequency Win32 Raw Input (WM_INPUT) mouse tracker & forwarder.
  *
- * Runs its own HWND_MESSAGE loop on a lightweight daemon thread so hardware mouse deltas are captured
- * at native USB polling rate (1000Hz–8000Hz) even when Minecraft's main thread is running at 10 FPS!
+ * Why we claim Raw Input AFTER Minecraft grabs the mouse:
+ * Windows only allows ONE registered RAWINPUTDEVICE per (UsagePage, Usage) per process.
+ * When Minecraft calls MouseHandler.grabMouse(), GLFW registers (0x01, 0x02) to GLFW's own HWND,
+ * which would steal WM_INPUT from our background thread.
  *
- * Drift-free handoff with Minecraft:
- * - Every hardware relative mouse movement increments rawTotalDx / rawTotalDy immediately.
- * - Minecraft's MouseHandler consumes the exact same counts when rawMouseInput is enabled, incrementing
- *   mcTotalDx / mcTotalDy.
- * - Each rendered world frame snapshots mcTotalDxAtCapture / mcTotalDyAtCapture inside FramePose.
- * - At 165Hz warp time, pendingDelta = rawTotal - framePose.mcTotalAtCapture, which is exact to the
- *   single DPI count with zero handoff jump even while MC is halfway through rendering the next frame!
+ * Solution:
+ * - Once grabbed in-world gameplay begins, our AsyncWarp-RawInput thread claims (0x01, 0x02) with
+ *   RIDEV_INPUTSINK on its own dedicated Win32 GetMessage thread (runs at 1000Hz-8000Hz even while
+ *   MC's main thread sleeps for 100ms at 10 FPS!).
+ * - Every hardware (lLastX, lLastY) is added atomically to BOTH:
+ *     1) rawTotalDx/Dy (read immediately at 165Hz by Vulkan)
+ *     2) pendingForMcDx/Dy (drained by MouseHandlerMixin when MC runs handleAccumulatedMovement)
+ * - Because BOTH Vulkan and Minecraft consume the EXACT SAME integer hardware stream,
+ *   (rawTotal - framePose.mcTotalAtCapture) is mathematically exact to 1 DPI count with ZERO drift!
+ * - When mouse is released (menu/inventory/Alt-Tab) or AsyncWarp is toggled OFF (F8), we release
+ *   Raw Input immediately and restore GLFW's normal input path.
  */
 public final class RawInputMouseTracker {
     private static final String CLASS_NAME = "AsyncWarpRawInputClass";
+
+    private static final int WM_APP_CLAIM_RAW = User32.WM_APP + 1;
+    private static final int WM_APP_RELEASE_RAW = User32.WM_APP + 2;
 
     // x64 Windows struct constants
     private static final int SIZEOF_RAWINPUTDEVICE = 16;
@@ -41,24 +50,25 @@ public final class RawInputMouseTracker {
 
     private final Logger log;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean claimed = new AtomicBoolean(false);
 
-    // Monotonic hardware raw mouse counters (updated by RawInput thread only when tracking active)
+    // Unified hardware raw mouse stream
     private final AtomicLong rawTotalDx = new AtomicLong(0L);
     private final AtomicLong rawTotalDy = new AtomicLong(0L);
+    private final AtomicLong pendingForMcDx = new AtomicLong(0L);
+    private final AtomicLong pendingForMcDy = new AtomicLong(0L);
     private final AtomicLong lastRawEventNanos = new AtomicLong(0L);
     private final AtomicLong rawEventCount = new AtomicLong(0L);
 
-    // Monotonic MC-consumed mouse counters (updated by MC main thread in MouseHandler.turnPlayer)
-    private volatile double mcTotalDx = 0.0;
-    private volatile double mcTotalDy = 0.0;
+    // Exact MC-consumed counter (sum of counts drained from pendingForMcDx/Dy)
+    private volatile long mcTotalDx = 0L;
+    private volatile long mcTotalDy = 0L;
 
-    // Live camera/input state mirrored from MC main thread for lock-free 165Hz reads
-    private volatile boolean trackingActive = false;
+    // Live camera/input parameters mirrored from MC main thread
     private volatile double mouseSensitivity = 0.5;
     private volatile boolean invertY = false;
     private volatile boolean scoping = false;
     private volatile boolean cinematicCamera = false;
-    private volatile boolean rawMouseInputEnabled = true;
 
     private Thread thread;
     private volatile long msgHwnd = 0L;
@@ -92,7 +102,7 @@ public final class RawInputMouseTracker {
 
         WindowProc proc = WindowProc.create((hwnd, uMsg, wParam, lParam) -> {
             if (uMsg == Win32Util.WM_INPUT) {
-                if (trackingActive) {
+                if (claimed.get()) {
                     sizeBuf.putInt(0, 64);
                     int bytes = Win32Util.getRawInputData(
                             lParam, Win32Util.RID_INPUT, rawBufAddr, sizeBufAddr, SIZEOF_RAWINPUTHEADER);
@@ -106,6 +116,8 @@ public final class RawInputMouseTracker {
                                 if (dx != 0 || dy != 0) {
                                     rawTotalDx.addAndGet(dx);
                                     rawTotalDy.addAndGet(dy);
+                                    pendingForMcDx.addAndGet(dx);
+                                    pendingForMcDy.addAndGet(dy);
                                     lastRawEventNanos.set(System.nanoTime());
                                     rawEventCount.incrementAndGet();
                                 }
@@ -115,7 +127,16 @@ public final class RawInputMouseTracker {
                 }
                 return 0L;
             }
+            if (uMsg == WM_APP_CLAIM_RAW) {
+                registerMouseDevice(hwnd, true);
+                return 0L;
+            }
+            if (uMsg == WM_APP_RELEASE_RAW) {
+                registerMouseDevice(0L, false);
+                return 0L;
+            }
             if (uMsg == User32.WM_CLOSE) {
+                registerMouseDevice(0L, false);
                 User32.DestroyWindow(hwnd);
                 return 0L;
             }
@@ -151,21 +172,8 @@ public final class RawInputMouseTracker {
                 return;
             }
             this.msgHwnd = hwnd;
-
-            // Register RAWINPUTDEVICE for mouse with RIDEV_INPUTSINK
-            ByteBuffer rid = stack.calloc(SIZEOF_RAWINPUTDEVICE);
-            rid.putShort(0, (short) 0x0001); // HID_USAGE_PAGE_GENERIC
-            rid.putShort(2, (short) 0x0002); // HID_USAGE_GENERIC_MOUSE
-            rid.putInt(4, Win32Util.RIDEV_INPUTSINK);
-            rid.putLong(8, hwnd);
-            boolean ok = Win32Util.registerRawInputDevices(MemoryUtil.memAddress(rid), 1, SIZEOF_RAWINPUTDEVICE);
-            if (!ok) {
-                log.error("[AsyncWarp][RawInput] RegisterRawInputDevices failed (err={})",
-                        org.lwjgl.system.windows.WinBase.GetLastError());
-            } else {
-                log.info("[AsyncWarp][RawInput] High-frequency WM_INPUT mouse listener started (HWND=0x{})",
-                        Long.toHexString(hwnd));
-            }
+            log.info("[AsyncWarp][RawInput] Dedicated WM_INPUT message thread ready (HWND=0x{})",
+                    Long.toHexString(hwnd));
             ready.countDown();
 
             MSG msg = MSG.calloc(stack);
@@ -177,17 +185,8 @@ public final class RawInputMouseTracker {
             log.error("[AsyncWarp][RawInput] Exception in RawInput loop", t);
             ready.countDown();
         } finally {
-            if (hwnd != 0L) {
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    ByteBuffer rid = stack.calloc(SIZEOF_RAWINPUTDEVICE);
-                    rid.putShort(0, (short) 0x0001);
-                    rid.putShort(2, (short) 0x0002);
-                    rid.putInt(4, Win32Util.RIDEV_REMOVE);
-                    rid.putLong(8, 0L);
-                    Win32Util.registerRawInputDevices(MemoryUtil.memAddress(rid), 1, SIZEOF_RAWINPUTDEVICE);
-                }
-            }
             this.msgHwnd = 0L;
+            claimed.set(false);
             if (registered) {
                 User32.UnregisterClass(CLASS_NAME, hInstance);
             }
@@ -198,9 +197,26 @@ public final class RawInputMouseTracker {
         }
     }
 
+    private void registerMouseDevice(long hwndTarget, boolean enable) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            ByteBuffer rid = stack.calloc(SIZEOF_RAWINPUTDEVICE);
+            rid.putShort(0, (short) 0x0001); // HID_USAGE_PAGE_GENERIC
+            rid.putShort(2, (short) 0x0002); // HID_USAGE_GENERIC_MOUSE
+            rid.putInt(4, enable ? Win32Util.RIDEV_INPUTSINK : Win32Util.RIDEV_REMOVE);
+            rid.putLong(8, enable ? hwndTarget : 0L);
+            boolean ok = Win32Util.registerRawInputDevices(MemoryUtil.memAddress(rid), 1, SIZEOF_RAWINPUTDEVICE);
+            if (!ok) {
+                log.warn("[AsyncWarp][RawInput] RegisterRawInputDevices(enable={}) failed (err={})",
+                        enable, org.lwjgl.system.windows.WinBase.GetLastError());
+            } else {
+                log.debug("[AsyncWarp][RawInput] Raw mouse registration {}", enable ? "CLAIMED" : "RELEASED");
+            }
+        }
+    }
+
     public void stop() {
         if (!running.compareAndSet(true, false)) return;
-        trackingActive = false;
+        claimed.set(false);
         long hwnd = this.msgHwnd;
         if (hwnd != 0L) {
             User32.PostMessage(hwnd, User32.WM_CLOSE, 0L, 0L);
@@ -216,60 +232,85 @@ public final class RawInputMouseTracker {
         }
     }
 
-    /** Called by MC main thread when mouse grab state or in-world state changes. */
-    public void updateState(
-            boolean activeForWarp,
+    /**
+     * Updates active state & claims/releases Win32 Raw Input cleanly on transitions.
+     * Returns true if we just released Raw Input (so caller can restore GLFW raw mouse mode if still grabbed).
+     */
+    public boolean updateState(
+            boolean shouldClaim,
             double sensitivity,
             boolean invertY,
             boolean scoping,
-            boolean cinematicCamera,
-            boolean rawMouseInputEnabled
+            boolean cinematicCamera
     ) {
-        boolean wasActive = this.trackingActive;
         this.mouseSensitivity = sensitivity;
         this.invertY = invertY;
         this.scoping = scoping;
         this.cinematicCamera = cinematicCamera;
-        this.rawMouseInputEnabled = rawMouseInputEnabled;
-        if (activeForWarp && !wasActive) {
-            // Freshly entered active grabbed gameplay: zero both baselines together
+
+        boolean wasClaimed = claimed.get();
+        if (shouldClaim && !wasClaimed) {
             resetCounters();
+            claimed.set(true);
+            long hwnd = this.msgHwnd;
+            if (hwnd != 0L) {
+                User32.PostMessage(hwnd, WM_APP_CLAIM_RAW, 0L, 0L);
+            }
+            return false;
+        } else if (!shouldClaim && wasClaimed) {
+            claimed.set(false);
+            resetCounters();
+            long hwnd = this.msgHwnd;
+            if (hwnd != 0L) {
+                User32.PostMessage(hwnd, WM_APP_RELEASE_RAW, 0L, 0L);
+            }
+            return true;
         }
-        this.trackingActive = activeForWarp;
+        return false;
+    }
+
+    /** Re-asserts our WM_INPUT registration right after GLFW's grabMouse() runs. */
+    public void reclaimAfterGrab() {
+        if (claimed.get()) {
+            resetCounters();
+            long hwnd = this.msgHwnd;
+            if (hwnd != 0L) {
+                User32.PostMessage(hwnd, WM_APP_CLAIM_RAW, 0L, 0L);
+            }
+        }
     }
 
     public void resetCounters() {
         rawTotalDx.set(0L);
         rawTotalDy.set(0L);
-        mcTotalDx = 0.0;
-        mcTotalDy = 0.0;
+        pendingForMcDx.set(0L);
+        pendingForMcDy.set(0L);
+        mcTotalDx = 0L;
+        mcTotalDy = 0L;
     }
 
-    /** Called by MouseHandlerMixin right as MC consumes accumulatedDX/DY in turnPlayer(). */
-    public void onMcMouseConsumed(double dx, double dy) {
-        if (!trackingActive) return;
+    /**
+     * Drains all raw mouse counts accumulated since the last MC frame and marks them consumed by MC.
+     * Called on MC main thread inside MouseHandler.handleAccumulatedMovement() right before turnPlayer().
+     */
+    public void drainForMinecraft(long[] outDxDy) {
+        long dx = pendingForMcDx.getAndSet(0L);
+        long dy = pendingForMcDy.getAndSet(0L);
         mcTotalDx += dx;
         mcTotalDy += dy;
-
-        // Guard against drift if Windows pointer acceleration (rawMouseInput=false) or Alt-Tab desync occurs
-        if (!rawMouseInputEnabled) {
-            rawTotalDx.set(Math.round(mcTotalDx));
-            rawTotalDy.set(Math.round(mcTotalDy));
-        } else {
-            long pendingX = rawTotalDx.get() - Math.round(mcTotalDx);
-            long pendingY = rawTotalDy.get() - Math.round(mcTotalDy);
-            if (Math.abs(pendingX) > 4000 || Math.abs(pendingY) > 4000) {
-                rawTotalDx.set(Math.round(mcTotalDx));
-                rawTotalDy.set(Math.round(mcTotalDy));
-            }
-        }
+        outDxDy[0] = dx;
+        outDxDy[1] = dy;
     }
 
-    public double getMcTotalDx() {
+    public boolean isClaimed() {
+        return claimed.get();
+    }
+
+    public long getMcTotalDx() {
         return mcTotalDx;
     }
 
-    public double getMcTotalDy() {
+    public long getMcTotalDy() {
         return mcTotalDy;
     }
 
@@ -289,16 +330,12 @@ public final class RawInputMouseTracker {
         return rawEventCount.get();
     }
 
-    public boolean isTrackingActive() {
-        return trackingActive;
-    }
-
     /**
      * Converts raw mouse delta (counts) into exact Minecraft (deltaYawDeg, deltaPitchDeg),
      * matching MouseHandler.turnPlayer + Entity.turn in Minecraft 1.21.1.
      */
     public void computeAngleDeltaDeg(double pendingDx, double pendingDy, float[] outYawPitchDeg) {
-        if (!trackingActive || cinematicCamera) {
+        if (!claimed.get() || cinematicCamera) {
             outYawPitchDeg[0] = 0.0f;
             outYawPitchDeg[1] = 0.0f;
             return;
@@ -309,7 +346,8 @@ public final class RawInputMouseTracker {
         // Entity.turn(yRot, xRot) multiplies both by 0.15F
         double dYaw = pendingDx * mult * 0.15;
         double dPitch = pendingDy * mult * 0.15 * (invertY ? -1.0 : 1.0);
-        outYawPitchDeg[0] = (float) dYaw;
-        outYawPitchDeg[1] = (float) dPitch;
+        // Safety clamp against extreme glitches
+        outYawPitchDeg[0] = (float) Math.max(-120.0, Math.min(120.0, dYaw));
+        outYawPitchDeg[1] = (float) Math.max(-90.0, Math.min(90.0, dPitch));
     }
 }

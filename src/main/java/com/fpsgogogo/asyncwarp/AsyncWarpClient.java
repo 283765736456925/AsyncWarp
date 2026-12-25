@@ -77,13 +77,18 @@ public class AsyncWarpClient {
         while (KEY_CYCLE_WARP_PACING.consumeClick()) {
             int cur = cfg.getTargetWarpFps();
             int next = switch (cur) {
-                case 0 -> 165;
-                case 165 -> 240;
+                case 0 -> 240;
                 case 240 -> 330;
+                case 330 -> -1;
                 default -> 0;
             };
             cfg.setTargetWarpFps(next);
-            showStatus(mc, "AsyncWarp Pacing: " + (next == 0 ? "VSync (FIFO + PresentWait)" : next + " FPS"));
+            String label = switch (next) {
+                case 0 -> "Auto Monitor Hz (MAILBOX)";
+                case -1 -> "Strict VSync (FIFO + PresentWait)";
+                default -> next + " FPS (MAILBOX)";
+            };
+            showStatus(mc, "AsyncWarp Pacing: " + label);
         }
     }
 

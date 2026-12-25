@@ -77,7 +77,8 @@ public final class AsyncWarpConfig {
     }
 
     public void setTargetWarpFps(int targetWarpFps) {
-        this.targetWarpFps = Math.max(0, Math.min(1000, targetWarpFps));
+        // -1 = explicit FIFO VSync, 0 = Auto monitor Hz (MAILBOX preferred), 1..1000 = custom Hz
+        this.targetWarpFps = Math.max(-1, Math.min(1000, targetWarpFps));
     }
 
     public double getLateLatchLeadMs() {
