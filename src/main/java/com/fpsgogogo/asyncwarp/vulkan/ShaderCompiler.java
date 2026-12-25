@@ -1,0 +1,128 @@
+package com.fpsgogogo.asyncwarp.vulkan;
+
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.util.shaderc.Shaderc;
+import org.slf4j.Logger;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/**
+ * Runtime GLSL -> SPIR-V compiler using lwjgl-shaderc, with automatic disk extraction
+ * and hot-reload change detection (config/asyncwarp/shaders/<name>).
+ */
+public final class ShaderCompiler {
+    private static final String RESOURCE_PREFIX = "/assets/asyncwarp/shaders/";
+
+    private final Path diskShaderDir;
+    private final Logger log;
+
+    public ShaderCompiler(Path gameDir, Logger log) {
+        this.diskShaderDir = gameDir.resolve("config").resolve("asyncwarp").resolve("shaders");
+        this.log = log;
+    }
+
+    /**
+     * Ensures the default shader file exists on disk so developers can edit it live for hot reload.
+     */
+    public Path ensureDiskShader(String fileName) {
+        Path diskPath = diskShaderDir.resolve(fileName);
+        try {
+            if (!Files.exists(diskPath)) {
+                String bundled = readBundledResource(fileName);
+                if (bundled != null) {
+                    Files.createDirectories(diskShaderDir);
+                    Files.writeString(diskPath, bundled, StandardCharsets.UTF_8);
+                    log.info("[AsyncWarp][Shader] Extracted default shader to {}", diskPath);
+                }
+            }
+        } catch (IOException e) {
+            log.warn("[AsyncWarp][Shader] Could not extract {} to disk: {}", fileName, e.getMessage());
+        }
+        return diskPath;
+    }
+
+    public long getLastModifiedMillis(Path path) {
+        try {
+            return Files.exists(path) ? Files.getLastModifiedTime(path).toMillis() : 0L;
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    public String loadShaderSource(String fileName) {
+        Path diskPath = ensureDiskShader(fileName);
+        try {
+            if (Files.exists(diskPath)) {
+                return Files.readString(diskPath, StandardCharsets.UTF_8);
+            }
+        } catch (IOException e) {
+            log.warn("[AsyncWarp][Shader] Failed reading disk shader {}, falling back to classpath: {}",
+                    diskPath, e.getMessage());
+        }
+        String bundled = readBundledResource(fileName);
+        if (bundled == null) {
+            throw new IllegalStateException("Missing bundled shader resource: " + RESOURCE_PREFIX + fileName);
+        }
+        return bundled;
+    }
+
+    /**
+     * Compiles a GLSL compute shader to SPIR-V. Caller MUST free the returned ByteBuffer with MemoryUtil.memFree().
+     */
+    public ByteBuffer compileCompute(String fileName, String glslSource) {
+        long compiler = Shaderc.shaderc_compiler_initialize();
+        long options = Shaderc.shaderc_compile_options_initialize();
+        if (compiler == 0L || options == 0L) {
+            if (options != 0L) Shaderc.shaderc_compile_options_release(options);
+            if (compiler != 0L) Shaderc.shaderc_compiler_release(compiler);
+            throw new IllegalStateException("Failed to initialize shaderc compiler");
+        }
+        try {
+            Shaderc.shaderc_compile_options_set_target_env(
+                    options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_3);
+            Shaderc.shaderc_compile_options_set_optimization_level(
+                    options, Shaderc.shaderc_optimization_level_performance);
+
+            long result = Shaderc.shaderc_compile_into_spv(
+                    compiler, glslSource, Shaderc.shaderc_compute_shader, fileName, "main", options);
+            try {
+                int status = Shaderc.shaderc_result_get_compilation_status(result);
+                if (status != Shaderc.shaderc_compilation_status_success) {
+                    String err = Shaderc.shaderc_result_get_error_message(result);
+                    log.error("[AsyncWarp][Shader] Compilation failed for {}:\n{}", fileName, err);
+                    return null;
+                }
+                ByteBuffer src = Shaderc.shaderc_result_get_bytes(result);
+                if (src == null || src.remaining() == 0) {
+                    log.error("[AsyncWarp][Shader] Empty SPIR-V output for {}", fileName);
+                    return null;
+                }
+                ByteBuffer copy = MemoryUtil.memAlloc(src.remaining());
+                copy.put(src);
+                copy.flip();
+                log.info("[AsyncWarp][Shader] Compiled {} -> {} bytes SPIR-V", fileName, copy.remaining());
+                return copy;
+            } finally {
+                Shaderc.shaderc_result_release(result);
+            }
+        } finally {
+            Shaderc.shaderc_compile_options_release(options);
+            Shaderc.shaderc_compiler_release(compiler);
+        }
+    }
+
+    private String readBundledResource(String fileName) {
+        try (InputStream in = ShaderCompiler.class.getResourceAsStream(RESOURCE_PREFIX + fileName)) {
+            if (in == null) return null;
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            log.error("[AsyncWarp][Shader] Failed reading bundled resource {}", fileName, e);
+            return null;
+        }
+    }
+}

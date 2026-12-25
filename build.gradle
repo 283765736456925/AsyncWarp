@@ -55,6 +55,9 @@ neoForge {
             if (project.findProperty('exitAfterSelfCheck') == 'true') {
                 systemProperty 'asyncwarp.exitAfterSelfCheck', 'true'
             }
+            if (project.findProperty('phase1SmokeTest') == 'true') {
+                systemProperty 'asyncwarp.phase1SmokeTest', 'true'
+            }
         }
 
         configureEach {

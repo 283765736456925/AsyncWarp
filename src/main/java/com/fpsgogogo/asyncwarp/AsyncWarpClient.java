@@ -1,37 +1,100 @@
 package com.fpsgogogo.asyncwarp;
 
+import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
+import com.fpsgogogo.asyncwarp.core.AsyncWarpController;
 import com.fpsgogogo.asyncwarp.probe.GlVkInteropProbe;
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
 import net.neoforged.api.distmarker.Dist;
-import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
-import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.CustomizeGuiOverlayEvent;
+import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
+import net.neoforged.neoforge.common.NeoForge;
+import org.lwjgl.glfw.GLFW;
 
 @Mod(value = AsyncWarpMod.MOD_ID, dist = Dist.CLIENT)
-@EventBusSubscriber(modid = AsyncWarpMod.MOD_ID, value = Dist.CLIENT)
 public class AsyncWarpClient {
-    public AsyncWarpClient(ModContainer container) {
+    private static final String KEY_CATEGORY = "key.categories.asyncwarp";
+
+    private static final KeyMapping KEY_TOGGLE_WARP = new KeyMapping(
+            "key.asyncwarp.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F8, KEY_CATEGORY);
+    private static final KeyMapping KEY_CYCLE_WORLD_CAP = new KeyMapping(
+            "key.asyncwarp.world_cap", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F9, KEY_CATEGORY);
+    private static final KeyMapping KEY_CYCLE_WARP_PACING = new KeyMapping(
+            "key.asyncwarp.warp_pacing", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F10, KEY_CATEGORY);
+
+    public AsyncWarpClient(IEventBus modEventBus, ModContainer container) {
         AsyncWarpMod.LOGGER.info("[AsyncWarp] Client entrypoint loaded.");
+        modEventBus.addListener(this::onRegisterKeyMappings);
+        modEventBus.addListener(this::onClientSetup);
+        NeoForge.EVENT_BUS.addListener(this::onClientTickPost);
+        NeoForge.EVENT_BUS.addListener(this::onDebugText);
     }
 
-    @SubscribeEvent
-    static void onClientSetup(FMLClientSetupEvent event) {
-        AsyncWarpMod.LOGGER.info("[AsyncWarp] Scheduling GL<->Vulkan zero-copy interop self-check on RenderThread...");
-        RenderSystem.recordRenderCall(() -> {
-            try {
-                GlVkInteropProbe.ProbeResult result = GlVkInteropProbe.runOnCurrentGlContext(AsyncWarpMod.LOGGER);
-                AsyncWarpMod.LOGGER.info("[AsyncWarp] Self-check summary: {}", result.summary());
-            } catch (Throwable t) {
-                AsyncWarpMod.LOGGER.error("[AsyncWarp] GL<->Vulkan self-check failed with exception!", t);
-            } finally {
-                if (Boolean.getBoolean("asyncwarp.exitAfterSelfCheck")) {
-                    AsyncWarpMod.LOGGER.info("[AsyncWarp] asyncwarp.exitAfterSelfCheck=true -> stopping Minecraft cleanly.");
-                    Minecraft.getInstance().stop();
+    private void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
+        event.register(KEY_TOGGLE_WARP);
+        event.register(KEY_CYCLE_WORLD_CAP);
+        event.register(KEY_CYCLE_WARP_PACING);
+    }
+
+    private void onClientSetup(FMLClientSetupEvent event) {
+        if (Boolean.getBoolean("asyncwarp.runStartupProbe") || Boolean.getBoolean("asyncwarp.exitAfterSelfCheck")) {
+            AsyncWarpMod.LOGGER.info("[AsyncWarp] Running GL<->Vulkan self-check probe on RenderThread...");
+            RenderSystem.recordRenderCall(() -> {
+                try {
+                    GlVkInteropProbe.ProbeResult result = GlVkInteropProbe.runOnCurrentGlContext(AsyncWarpMod.LOGGER);
+                    AsyncWarpMod.LOGGER.info("[AsyncWarp] Self-check summary: {}", result.summary());
+                } catch (Throwable t) {
+                    AsyncWarpMod.LOGGER.error("[AsyncWarp] GL<->Vulkan self-check failed!", t);
+                } finally {
+                    if (Boolean.getBoolean("asyncwarp.exitAfterSelfCheck")) {
+                        Minecraft.getInstance().stop();
+                    }
                 }
-            }
-        });
+            });
+        }
+    }
+
+    private void onClientTickPost(ClientTickEvent.Post event) {
+        Minecraft mc = Minecraft.getInstance();
+        AsyncWarpConfig cfg = AsyncWarpConfig.get();
+
+        while (KEY_TOGGLE_WARP.consumeClick()) {
+            boolean on = cfg.toggleEnabled();
+            showStatus(mc, "AsyncWarp: " + (on ? "ON (3DoF)" : "OFF (Vanilla GL)"));
+        }
+        while (KEY_CYCLE_WORLD_CAP.consumeClick()) {
+            int cap = cfg.cycleArtificialWorldFpsCap();
+            showStatus(mc, "AsyncWarp Test World Cap: " + (cap > 0 ? cap + " FPS" : "OFF"));
+        }
+        while (KEY_CYCLE_WARP_PACING.consumeClick()) {
+            int cur = cfg.getTargetWarpFps();
+            int next = switch (cur) {
+                case 0 -> 165;
+                case 165 -> 240;
+                case 240 -> 330;
+                default -> 0;
+            };
+            cfg.setTargetWarpFps(next);
+            showStatus(mc, "AsyncWarp Pacing: " + (next == 0 ? "VSync (FIFO + PresentWait)" : next + " FPS"));
+        }
+    }
+
+    private void onDebugText(CustomizeGuiOverlayEvent.DebugText event) {
+        AsyncWarpController.get().appendF3Lines(event.getRight());
+    }
+
+    private static void showStatus(Minecraft mc, String msg) {
+        AsyncWarpMod.LOGGER.info("[AsyncWarp] {}", msg);
+        if (mc.player != null) {
+            mc.player.displayClientMessage(Component.literal("§b[AsyncWarp] §f" + msg), true);
+        }
     }
 }

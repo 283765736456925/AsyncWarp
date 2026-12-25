@@ -1,0 +1,6 @@
+{
+  "key.categories.asyncwarp": "AsyncWarp",
+  "key.asyncwarp.toggle": "Toggle AsyncWarp (ON/OFF)",
+  "key.asyncwarp.world_cap": "Cycle Test World FPS Cap (OFF/10/20/30)",
+  "key.asyncwarp.warp_pacing": "Cycle Warp Pacing (VSync/165/240/330)"
+}
