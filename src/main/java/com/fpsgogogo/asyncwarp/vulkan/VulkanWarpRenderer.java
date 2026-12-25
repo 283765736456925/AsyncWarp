@@ -6,6 +6,7 @@ import com.fpsgogogo.asyncwarp.core.FrameMailbox;
 import com.fpsgogogo.asyncwarp.core.FramePose;
 import com.fpsgogogo.asyncwarp.core.SharedFrameSlot;
 import com.fpsgogogo.asyncwarp.input.RawInputMouseTracker;
+import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
 import com.fpsgogogo.asyncwarp.win32.Win32Util;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
@@ -253,6 +254,7 @@ public final class VulkanWarpRenderer {
     private long lastPresentId = 0L;
     private long lastVblankNanos = 0L;
     private double ewmaRefreshPeriodNs = 1_000_000_000.0 / 165.0;
+    private long lastSyncedExportCount = -1L;
 
     // Telemetry
     private volatile double warpFps = 0.0;
@@ -1171,9 +1173,9 @@ public final class VulkanWarpRenderer {
             if (m == KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR) hasMailbox = true;
             if (m == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR) hasImmediate = true;
         }
-        if (targetFps < 0) return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
+        if (targetFps == AsyncWarpConfig.TARGET_FPS_FIFO_VSYNC) return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
         if (hasMailbox) return KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR;
-        if (targetFps > 0 && hasImmediate) return KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (hasImmediate) return KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
         return KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
     }
 
@@ -1241,6 +1243,7 @@ public final class VulkanWarpRenderer {
             }
 
             // 1. Frame pacing BEFORE late-latch input & pose sampling
+            long tPace0 = System.nanoTime();
             paceBeforeWarp(cfg, nextCustomPacingNanos);
             int effectiveTargetFps = resolveEffectivePacingFps(cfg);
             if (effectiveTargetFps > 0) {
@@ -1266,6 +1269,7 @@ public final class VulkanWarpRenderer {
                 }
                 imgIdx = pImgIdx.get(0);
             }
+            double paceAndAcquireMs = (System.nanoTime() - tPace0) / 1_000_000.0;
 
             // 3. Pin mailbox latest + history slots and execute reprojection
             mailbox.lockConsumerRead();
@@ -1280,8 +1284,11 @@ public final class VulkanWarpRenderer {
                 FramePose pose = curSlot.pose;
 
                 // 4. Late-latch freshest Raw Input rotation + intra-tick 6DoF camera position
+                long lateLatchNs = System.nanoTime();
+                long rawEventNs = rawInput.getLastRawEventNanos();
                 AsyncWarpConfig.ReprojectionMode mode = cfg.getReprojectionMode();
-                boolean phase2AutoTest = Boolean.getBoolean("asyncwarp.phase2WorldTest") && pose.hasSeparateOverlay;
+                boolean phase2AutoTest = (Boolean.getBoolean("asyncwarp.phase2WorldTest")
+                        || Boolean.getBoolean("asyncwarp.phase3IrisTest")) && pose.hasSeparateOverlay;
                 boolean allowWarp = (pose.warpEligible || phase2AutoTest)
                         && pose.hasSeparateOverlay
                         && mode != AsyncWarpConfig.ReprojectionMode.OFF_PASSTHROUGH
@@ -1343,7 +1350,10 @@ public final class VulkanWarpRenderer {
                         && curSlot.hasDepth && posDeltaLen > 1e-4f;
                 boolean extremeFlick = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
                         && curSlot.hasDepth && (Math.abs(dYaw) > 6.5f || Math.abs(dPitch) > 6.5f);
-                boolean runFull6DoF = translating || extremeFlick;
+                boolean irisMaskedHandWarp = allowWarp && pose.hasMaskedHandInWorld
+                        && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
+                        && curSlot.hasDepth && (rotating || translating);
+                boolean runFull6DoF = translating || extremeFlick || irisMaskedHandWarp;
 
                 if (rotating || translating) {
                     float curYaw = pose.yawDeg + dYaw;
@@ -1392,14 +1402,19 @@ public final class VulkanWarpRenderer {
                 }
                 mailbox.clearPendingFlag();
 
+                byte ganttPathTag;
                 if (!pose.hasSeparateOverlay) {
                     lastActivePathName = "MENU-1:1";
+                    ganttPathTag = LatencyTelemetry.PATH_OFF_OR_MENU;
                 } else if (runFull6DoF) {
                     lastActivePathName = useHistory ? "6DoF+HIST" : "6DoF";
+                    ganttPathTag = LatencyTelemetry.PATH_6DOF;
                 } else if (rotating) {
                     lastActivePathName = "3DoF-FAST";
+                    ganttPathTag = LatencyTelemetry.PATH_3DOF;
                 } else {
                     lastActivePathName = "WORLD-1:1";
+                    ganttPathTag = LatencyTelemetry.PATH_1TO1;
                 }
 
                 long tGpu0 = System.nanoTime();
@@ -1411,10 +1426,12 @@ public final class VulkanWarpRenderer {
                 presentSwapchainImage(imgIdx);
 
                 checkVk(VK10.vkWaitForFences(device, inFlightFence, true, 1_000_000_000L), "vkWaitForFences");
-                double wallWaitMs = (System.nanoTime() - tGpu0) / 1_000_000.0;
+                long presentDoneNs = System.nanoTime();
+                double wallWaitMs = (presentDoneNs - tGpu0) / 1_000_000.0;
                 lastComputeMs = wallWaitMs;
                 ewmaComputeMs = ewmaComputeMs == 0.0 ? wallWaitMs : (ewmaComputeMs * 0.9 + wallWaitMs * 0.1);
 
+                double measuredGpuMs = wallWaitMs;
                 // Read true hardware GPU execution time from timestamp query pool
                 if (timestampQueryPool != 0L) {
                     try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -1425,6 +1442,7 @@ public final class VulkanWarpRenderer {
                             long ticks = ts.get(1) - ts.get(0);
                             if (ticks >= 0L) {
                                 double trueGpuMs = (ticks * (double) timestampPeriodNs) / 1_000_000.0;
+                                measuredGpuMs = trueGpuMs;
                                 ewmaGpuTimestampMs = ewmaGpuTimestampMs == 0.0
                                         ? trueGpuMs
                                         : (ewmaGpuTimestampMs * 0.9 + trueGpuMs * 0.1);
@@ -1432,6 +1450,20 @@ public final class VulkanWarpRenderer {
                         }
                     }
                 }
+
+                LatencyTelemetry.get().recordVulkanWarpFrame(
+                        tGpu0,
+                        presentDoneNs,
+                        lateLatchNs,
+                        rawEventNs,
+                        pose.renderStartNanos,
+                        paceAndAcquireMs,
+                        measuredGpuMs,
+                        wallWaitMs,
+                        allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6,
+                        allowWarp && mode != AsyncWarpConfig.ReprojectionMode.OFF_PASSTHROUGH,
+                        ganttPathTag
+                );
 
                 presentingLive = true;
                 totalWarpedFrames++;
@@ -1907,6 +1939,7 @@ public final class VulkanWarpRenderer {
 
     private int resolveEffectivePacingFps(AsyncWarpConfig cfg) {
         int configured = cfg.getTargetWarpFps();
+        if (configured == AsyncWarpConfig.TARGET_FPS_1TO1_SYNC) return AsyncWarpConfig.TARGET_FPS_1TO1_SYNC;
         if (configured > 0) return configured;
         if (configured == 0 && activePresentMode != KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
             return Math.max(60, monitorRefreshHz.get());
@@ -1916,6 +1949,19 @@ public final class VulkanWarpRenderer {
 
     private void paceBeforeWarp(AsyncWarpConfig cfg, long nextCustomTargetNanos) {
         int effectiveFps = resolveEffectivePacingFps(cfg);
+        if (effectiveFps == AsyncWarpConfig.TARGET_FPS_1TO1_SYNC) {
+            // 1:1 world-synced low-latency mode: wait for the next newly exported world frame (<= 120ms timeout)
+            long deadline = System.nanoTime() + 120_000_000L;
+            while (running.get()
+                    && cfg.isEnabled()
+                    && cfg.getTargetWarpFps() == AsyncWarpConfig.TARGET_FPS_1TO1_SYNC
+                    && mailbox.getTotalExportedFrames() == lastSyncedExportCount
+                    && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(200_000L);
+            }
+            lastSyncedExportCount = mailbox.getTotalExportedFrames();
+            return;
+        }
         if (effectiveFps == 0) {
             if (presentWaitEnabled && lastPresentId > 0L && swapchain != 0L) {
                 int wRes = KHRPresentWait.vkWaitForPresentKHR(device, swapchain, lastPresentId, 50_000_000L);

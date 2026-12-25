@@ -1,5 +1,6 @@
 package com.fpsgogogo.asyncwarp.core;
 
+import com.fpsgogogo.asyncwarp.compat.IrisCompat;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.platform.TextureUtil;
@@ -14,6 +15,9 @@ import org.lwjgl.opengl.GL30;
  * Explicitly allocates GL_RGBA8 color + GL_DEPTH_COMPONENT32F (or GL_DEPTH32F_STENCIL8 if stencil is enabled)
  * so glBlitFramebuffer(GL_DEPTH_BUFFER_BIT) into our Vulkan-exported VK_FORMAT_D32_SFLOAT / D32F_S8 shared
  * frame slots is 100% format-exact on NVIDIA drivers with zero implicit conversions or blit errors.
+ *
+ * Also assigns unique monotonic Iris RenderTarget buffer versions so Iris's RenderTargets#resizeIfNeeded
+ * and FinalPassRenderer seamlessly track overscan target switches & resizes.
  */
 public final class OverscanWorldTarget extends RenderTarget {
     private final boolean explicitStencil;
@@ -26,6 +30,7 @@ public final class OverscanWorldTarget extends RenderTarget {
             super.enableStencil();
         }
         this.createBuffers(width, height, false);
+        IrisCompat.assignUniqueRenderTargetVersions(this);
     }
 
     @Override
@@ -89,8 +94,14 @@ public final class OverscanWorldTarget extends RenderTarget {
         }
 
         this.checkStatus();
+        int glErr = GL11.glGetError();
+        if (glErr == GL11.GL_OUT_OF_MEMORY) {
+            this.destroyBuffers();
+            throw new IllegalStateException("GL_OUT_OF_MEMORY creating OverscanWorldTarget " + width + "x" + height);
+        }
         this.clear(clearError);
         this.unbindRead();
+        IrisCompat.assignUniqueRenderTargetVersions(this);
     }
 
     public boolean isExplicitStencil() {

@@ -3,6 +3,7 @@ package com.fpsgogogo.asyncwarp;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
 import com.fpsgogogo.asyncwarp.core.AsyncWarpController;
 import com.fpsgogogo.asyncwarp.probe.GlVkInteropProbe;
+import com.fpsgogogo.asyncwarp.ui.F3TelemetryOverlay;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.KeyMapping;
@@ -16,6 +17,7 @@ import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.CustomizeGuiOverlayEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
+import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.glfw.GLFW;
 
@@ -40,6 +42,7 @@ public class AsyncWarpClient {
         modEventBus.addListener(this::onClientSetup);
         NeoForge.EVENT_BUS.addListener(this::onClientTickPost);
         NeoForge.EVENT_BUS.addListener(this::onDebugText);
+        NeoForge.EVENT_BUS.addListener(this::onRenderGuiLayerPost);
     }
 
     private void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
@@ -51,6 +54,10 @@ public class AsyncWarpClient {
     }
 
     private void onClientSetup(FMLClientSetupEvent event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.gameDirectory != null) {
+            AsyncWarpConfig.get().initConfigFile(mc.gameDirectory.toPath());
+        }
         if (Boolean.getBoolean("asyncwarp.runStartupProbe") || Boolean.getBoolean("asyncwarp.exitAfterSelfCheck")) {
             AsyncWarpMod.LOGGER.info("[AsyncWarp] Running GL<->Vulkan self-check probe on RenderThread...");
             RenderSystem.recordRenderCall(() -> {
@@ -71,6 +78,9 @@ public class AsyncWarpClient {
     private void onClientTickPost(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
         AsyncWarpConfig cfg = AsyncWarpConfig.get();
+
+        // 4Hz JSON config hot-reload
+        cfg.pollHotReload();
 
         // Update 6DoF camera trajectory snapshot at exact end of every client tick (20Hz)
         AsyncWarpController.get().onClientTickPost(mc);
@@ -102,17 +112,11 @@ public class AsyncWarpClient {
             showStatus(mc, "Test World Cap: " + (cap > 0 ? cap + " FPS (20Hz Ticks Active)" : "OFF"));
         }
         while (KEY_CYCLE_WARP_PACING.consumeClick()) {
-            int cur = cfg.getTargetWarpFps();
-            int next = switch (cur) {
-                case 0 -> 240;
-                case 240 -> 330;
-                case 330 -> -1;
-                default -> 0;
-            };
-            cfg.setTargetWarpFps(next);
+            int next = cfg.cycleTargetWarpFps();
             String label = switch (next) {
-                case 0 -> "Auto Monitor Hz (MAILBOX)";
-                case -1 -> "Strict VSync (FIFO + PresentWait)";
+                case AsyncWarpConfig.TARGET_FPS_AUTO_MONITOR -> "Auto Monitor Hz (MAILBOX)";
+                case AsyncWarpConfig.TARGET_FPS_1TO1_SYNC -> "1:1 Low-Latency (World-Synced)";
+                case AsyncWarpConfig.TARGET_FPS_FIFO_VSYNC -> "Strict VSync (FIFO + PresentWait)";
                 default -> next + " FPS (MAILBOX)";
             };
             showStatus(mc, "Warp Pacing: " + label);
@@ -121,6 +125,10 @@ public class AsyncWarpClient {
 
     private void onDebugText(CustomizeGuiOverlayEvent.DebugText event) {
         AsyncWarpController.get().appendF3Lines(event.getRight());
+    }
+
+    private void onRenderGuiLayerPost(RenderGuiLayerEvent.Post event) {
+        F3TelemetryOverlay.onRenderGuiLayerPost(event);
     }
 
     private static void showStatus(Minecraft mc, String msg) {

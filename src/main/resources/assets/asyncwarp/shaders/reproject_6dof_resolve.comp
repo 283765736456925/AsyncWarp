@@ -63,7 +63,7 @@ bool tryBackwardSample(
         return false;
     }
     float dSrc = texture(frameDepth, uvSrc).r;
-    if (dSrc >= 0.99999) {
+    if (dSrc >= 0.99999 || dSrc <= 1e-5) {
         return false;
     }
     float zExpected = -pSrc.z;

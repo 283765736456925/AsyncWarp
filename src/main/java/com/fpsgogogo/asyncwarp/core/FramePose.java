@@ -9,11 +9,14 @@ import org.joml.Quaternionf;
  */
 public final class FramePose {
     public final long frameIndex;
+    public final long renderStartNanos;
     public final long captureNanos;
     public final long continuityEpoch;
     public final boolean warpEligible;
     /** True when world is in worldColor/worldDepth (overscanned) and Hand+HUD is in overlayColor (native). */
     public final boolean hasSeparateOverlay;
+    /** True when Iris shader mode extracted shaded hand into overlay and stamped 0.0 depth holes in worldTarget. */
+    public volatile boolean hasMaskedHandInWorld = false;
 
     // Exact Minecraft Camera orientation (degrees) and position (world coords)
     public final float yawDeg;
@@ -52,6 +55,7 @@ public final class FramePose {
 
     public FramePose(
             long frameIndex,
+            long renderStartNanos,
             long captureNanos,
             long continuityEpoch,
             boolean warpEligible,
@@ -76,6 +80,7 @@ public final class FramePose {
             double mcTotalDyAtCapture
     ) {
         this.frameIndex = frameIndex;
+        this.renderStartNanos = renderStartNanos > 0L ? renderStartNanos : captureNanos;
         this.captureNanos = captureNanos;
         this.continuityEpoch = continuityEpoch;
         this.warpEligible = warpEligible;
@@ -111,9 +116,11 @@ public final class FramePose {
     }
 
     public static FramePose passthrough(long frameIndex, int winW, int winH, long continuityEpoch) {
+        long now = System.nanoTime();
         return new FramePose(
                 frameIndex,
-                System.nanoTime(),
+                now,
+                now,
                 continuityEpoch,
                 false,
                 false,

@@ -4,5 +4,5 @@
   "key.asyncwarp.overscan": "切换对称超视场 (0%/20%/30%/40%/50%)",
   "key.asyncwarp.toggle": "开关异步重投影 (ON/OFF)",
   "key.asyncwarp.world_cap": "切换测试世界限帧 (关/10/20/30)",
-  "key.asyncwarp.warp_pacing": "切换重投影输出节拍 (Auto/240/330/FIFO)"
+  "key.asyncwarp.warp_pacing": "切换重投影输出节拍 (Auto/240/330/1:1低延迟/FIFO)"
 }

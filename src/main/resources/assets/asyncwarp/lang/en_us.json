@@ -4,5 +4,5 @@
   "key.asyncwarp.overscan": "Cycle Overscan (0%/20%/30%/40%/50%)",
   "key.asyncwarp.toggle": "Toggle AsyncWarp (ON/OFF)",
   "key.asyncwarp.world_cap": "Cycle Test World FPS Cap (OFF/10/20/30)",
-  "key.asyncwarp.warp_pacing": "Cycle Warp Pacing (Auto/240/330/FIFO)"
+  "key.asyncwarp.warp_pacing": "Cycle Warp Pacing (Auto/240/330/1:1/FIFO)"
 }

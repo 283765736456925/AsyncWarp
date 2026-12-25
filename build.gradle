@@ -51,6 +51,9 @@ neoForge {
     runs {
         client {
             client()
+            if (project.hasProperty('customGameDir')) {
+                gameDirectory = project.file(project.property('customGameDir').toString())
+            }
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
             if (project.findProperty('exitAfterSelfCheck') == 'true') {
                 systemProperty 'asyncwarp.exitAfterSelfCheck', 'true'
@@ -60,6 +63,10 @@ neoForge {
             }
             if (project.findProperty('phase2WorldTest') == 'true') {
                 systemProperty 'asyncwarp.phase2WorldTest', 'true'
+                programArguments.addAll('--quickPlaySingleplayer', 'New World')
+            }
+            if (project.findProperty('phase3IrisTest') == 'true') {
+                systemProperty 'asyncwarp.phase3IrisTest', 'true'
                 programArguments.addAll('--quickPlaySingleplayer', 'New World')
             }
         }

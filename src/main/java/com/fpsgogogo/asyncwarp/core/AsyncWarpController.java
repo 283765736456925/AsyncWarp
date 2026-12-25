@@ -1,8 +1,11 @@
 package com.fpsgogogo.asyncwarp.core;
 
 import com.fpsgogogo.asyncwarp.AsyncWarpMod;
+import com.fpsgogogo.asyncwarp.compat.IrisCompat;
+import com.fpsgogogo.asyncwarp.compat.IrisHandExtractor;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
 import com.fpsgogogo.asyncwarp.input.RawInputMouseTracker;
+import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
 import com.fpsgogogo.asyncwarp.vulkan.VulkanWarpRenderer;
 import com.fpsgogogo.asyncwarp.win32.Win32OverlayWindow;
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -58,6 +61,8 @@ public final class AsyncWarpController {
     // Split render targets (RenderThread only)
     private OverscanWorldTarget worldTarget;
     private OverlayHudTarget overlayTarget;
+    private final IrisHandExtractor irisHandExtractor = new IrisHandExtractor();
+    private final int[] scratchIrisDepths = new int[3];
     private int lastLevelRendererW = 0;
     private int lastLevelRendererH = 0;
 
@@ -65,7 +70,10 @@ public final class AsyncWarpController {
     private RenderTarget activeMainTargetOverride = null;
     private boolean overscanProjectionActive = false;
     private boolean splitActiveThisFrame = false;
+    private boolean irisShaderActiveThisFrame = false;
     private boolean lastPublishedFrameWasSplit = false;
+    private long currentWorldRenderStartNanos = 0L;
+    private long lastVanillaSwapEndNanos = 0L;
     private int currentWinW = 0;
     private int currentWinH = 0;
     private int currentWorldW = 0;
@@ -127,6 +135,39 @@ public final class AsyncWarpController {
 
     public CameraTrajectoryTracker getTrajectoryTracker() {
         return trajectoryTracker;
+    }
+
+    public boolean isInitialized() {
+        return initialized && !shutDown;
+    }
+
+    public double getWorldFps() {
+        return worldFps;
+    }
+
+    public double getWarpFps() {
+        return vulkanRenderer != null ? vulkanRenderer.getWarpFps() : 0.0;
+    }
+
+    public double getGpuWarpMs() {
+        return vulkanRenderer != null ? vulkanRenderer.getEwmaGpuTimestampMs() : 0.0;
+    }
+
+    public String getGpuShortName() {
+        if (vulkanRenderer == null) return "GPU";
+        String n = vulkanRenderer.getDeviceName();
+        if (n == null) return "GPU";
+        n = n.replace("NVIDIA ", "").replace("GeForce ", "").replace("AMD ", "").replace("Radeon ", "");
+        return n.trim();
+    }
+
+    public void onVanillaGlSwapCompleted(long swapStartNs, long swapEndNs) {
+        double periodMs = lastVanillaSwapEndNanos > 0L
+                ? (swapEndNs - lastVanillaSwapEndNanos) / 1_000_000.0
+                : 16.6;
+        lastVanillaSwapEndNanos = swapEndNs;
+        long frameStart = currentWorldRenderStartNanos > 0L ? currentWorldRenderStartNanos : swapStartNs;
+        LatencyTelemetry.get().recordVanillaGlFrame(frameStart, swapStartNs, swapEndNs, periodMs);
     }
 
     /**
@@ -247,7 +288,9 @@ public final class AsyncWarpController {
     // -------------------------------------------------------------------------
 
     public void onBeforeRenderLevel(Minecraft mc, boolean hasActivePostEffect) {
+        currentWorldRenderStartNanos = System.nanoTime();
         splitActiveThisFrame = false;
+        irisShaderActiveThisFrame = IrisCompat.isShaderPackInUse();
         overscanProjectionActive = false;
         activeMainTargetOverride = null;
         capturingOverlayFlag = false;
@@ -257,6 +300,15 @@ public final class AsyncWarpController {
         Window win = mc.getWindow();
         int winW = win.getWidth();
         int winH = win.getHeight();
+
+        // Optional PRE_WARP alignment: wait briefly (<= 2ms) if previous GL->VK frame has not yet been consumed
+        if (cfg.isEnabled() && cfg.isWorldPreWarpAlign() && cfg.getArtificialWorldFpsCap() == 0
+                && isPresentingActive() && mailbox.isAnyGlSemPending()) {
+            long deadline = System.nanoTime() + 2_000_000L;
+            while (mailbox.isAnyGlSemPending() && System.nanoTime() < deadline) {
+                java.util.concurrent.locks.LockSupport.parkNanos(150_000L);
+            }
+        }
 
         // CRITICAL: Always restore LevelRenderer's internal targets (entityTarget / transparencyChain)
         // back to native window size when AsyncWarp is toggled OFF (F8) or not eligible!
@@ -290,7 +342,27 @@ public final class AsyncWarpController {
         int padY = dims[3];
 
         boolean stencil = mc.getMainRenderTarget().isStencilEnabled();
-        ensureSplitTargets(worldW, worldH, winW, winH, stencil);
+        try {
+            ensureSplitTargets(worldW, worldH, winW, winH, stencil);
+            if (overscanPct > 0 && LatencyTelemetry.get().isOverscanAutoDowngraded()) {
+                LatencyTelemetry.get().setOverscanAutoDowngraded(false, "");
+            }
+        } catch (RuntimeException oom) {
+            if (overscanPct > 0) {
+                LOG.warn("[AsyncWarp] Overscan {}x{} allocation failed ({}); auto-downgrading Overscan to 0%!",
+                        worldW, worldH, oom.getMessage());
+                cfg.setOverscanPercent(0);
+                LatencyTelemetry.get().setOverscanAutoDowngraded(true, "VRAM OOM");
+                overscanPct = 0;
+                worldW = winW;
+                worldH = winH;
+                padX = 0;
+                padY = 0;
+                ensureSplitTargets(worldW, worldH, winW, winH, stencil);
+            } else {
+                throw oom;
+            }
+        }
         ensureLevelRendererSize(mc, worldW, worldH);
 
         currentWinW = winW;
@@ -338,6 +410,7 @@ public final class AsyncWarpController {
 
         this.pendingWorldPose = new FramePose(
                 frameCounter + 1,
+                currentWorldRenderStartNanos,
                 System.nanoTime(),
                 trajectoryTracker.getContinuityEpoch(),
                 eligible,
@@ -389,7 +462,41 @@ public final class AsyncWarpController {
     public void onBeforeGuiRender(Minecraft mc) {
         overscanProjectionActive = false;
         activeMainTargetOverride = null;
+        if (currentWorldRenderStartNanos > 0L) {
+            LatencyTelemetry.get().recordWorldRenderSpan(
+                    currentWorldRenderStartNanos, System.nanoTime(), irisShaderActiveThisFrame);
+        }
         if (!splitActiveThisFrame) return;
+
+        // Under Iris shaders, the first-person hand was rendered & shaded inside Iris's pipeline into worldTarget.
+        // Extract the exact shaded hand pixels into overlayTarget via depthtex0/1/2 diff and stamp 0.0 depth
+        // hole sentinels into worldTarget depth so 6DoF fills behind the hand cleanly with ZERO ghosting!
+        if (AsyncWarpConfig.get().isSeparateHandHud()
+                && irisShaderActiveThisFrame
+                && worldTarget != null
+                && overlayTarget != null) {
+            if (IrisCompat.queryActiveDepthTextures(currentWorldW, currentWorldH, scratchIrisDepths)) {
+                boolean extracted = irisHandExtractor.extractShadedHandAndMaskWorldDepth(
+                        worldTarget.frameBufferId,
+                        worldTarget.getColorTextureId(),
+                        currentWorldW,
+                        currentWorldH,
+                        scratchIrisDepths[0],
+                        scratchIrisDepths[1],
+                        scratchIrisDepths[2],
+                        overlayTarget.frameBufferId,
+                        overlayTarget.getColorTextureId(),
+                        currentWinW,
+                        currentWinH,
+                        currentPadX,
+                        currentPadY
+                );
+                if (extracted && pendingWorldPose != null) {
+                    pendingWorldPose.hasMaskedHandInWorld = true;
+                }
+            }
+        }
+
         if (AsyncWarpConfig.get().isSeparateHandHud() && overlayTarget != null) {
             overlayTarget.bindWrite(true);
             beginOverlayBlendCapture();
@@ -545,9 +652,15 @@ public final class AsyncWarpController {
                     vulkanRenderer.getPhysicalDevice(), vulkanRenderer.getDevice(),
                     targetWorldW, targetWorldH, fbW, fbH, stencil);
         }
+        LatencyTelemetry.get().updateVramEstimate(
+                targetWorldW, targetWorldH, fbW, fbH,
+                FrameMailbox.SLOT_COUNT, Math.max(3, vulkanRenderer.getSwapchainImageCount()));
 
         FramePose pose = this.pendingWorldPose;
         this.pendingWorldPose = null;
+
+        boolean autoWorldTest = Boolean.getBoolean("asyncwarp.phase2WorldTest")
+                || Boolean.getBoolean("asyncwarp.phase3IrisTest");
 
         if (splitActiveThisFrame && cfg.isSeparateHandHud()
                 && worldTarget != null && overlayTarget != null
@@ -563,7 +676,12 @@ public final class AsyncWarpController {
             if (glErr != GL11.GL_NO_ERROR) {
                 LOG.error("[AsyncWarp][GL] Error 0x{} after publishSplitFromOpenGL!", Integer.toHexString(glErr));
             }
-            if (Boolean.getBoolean("asyncwarp.phase2WorldTest") && !phase2DumpedGlImages && phase2SplitFramesExported >= 30) {
+            if (Boolean.getBoolean("asyncwarp.phase3IrisTest")
+                    && phase2SplitFramesExported == 15
+                    && !mc.getDebugOverlay().showDebugScreen()) {
+                mc.getDebugOverlay().toggleOverlay();
+            }
+            if (autoWorldTest && !phase2DumpedGlImages && phase2SplitFramesExported >= 35) {
                 phase2DumpedGlImages = true;
                 dumpPhase2GlDiagnostics(mc, mainTarget);
                 vulkanRenderer.requestDebugDumpOnce();
@@ -597,19 +715,26 @@ public final class AsyncWarpController {
                     vulkanRenderer.getActivePresentModeName());
         }
 
-        // Automated Phase 2 in-world 6DoF test completion
-        if (Boolean.getBoolean("asyncwarp.phase2WorldTest")
+        // Automated Phase 2 / Phase 3 in-world 6DoF (+ Iris) test completion
+        if (autoWorldTest
                 && !phase2StopRequested
                 && phase2DumpedGlImages
                 && vulkanRenderer.getPhase2Test6DoFFrames() >= 200) {
             phase2StopRequested = true;
-            LOG.info("[AsyncWarp][Phase2Test] PASS! 6DoFFrames={} | WarpFPS={} | GPU={}ms | FenceWait={}ms | Blit={}ms | p99={}ms | Swapchain={}x{} {} (Images={}) | Path={}",
+            LatencyTelemetry tel = LatencyTelemetry.get();
+            LOG.info("[AsyncWarp][WorldTest] PASS! Iris={} ({}) | 6DoFFrames={} | WorldFPS={} | WarpFPS={} | GPU={}ms | Blit={}ms | p99={}ms | Latency[Look={}ms Move={}ms World={}ms VSync={}ms] | Swapchain={}x{} {} (Images={}) | Path={}",
+                    IrisCompat.isShaderPackInUse(),
+                    IrisCompat.getActiveShaderPackName(),
                     vulkanRenderer.getPhase2Test6DoFFrames(),
+                    String.format(Locale.ROOT, "%.1f", worldFps),
                     String.format(Locale.ROOT, "%.1f", vulkanRenderer.getWarpFps()),
                     String.format(Locale.ROOT, "%.3f", vulkanRenderer.getEwmaGpuTimestampMs()),
-                    String.format(Locale.ROOT, "%.3f", vulkanRenderer.getEwmaComputeMs()),
                     String.format(Locale.ROOT, "%.3f", mailbox.getLastBlitMs()),
                     String.format(Locale.ROOT, "%.2f", vulkanRenderer.getP99FrameIntervalMs()),
+                    String.format(Locale.ROOT, "%.2f", tel.getLookLatencyMs()),
+                    String.format(Locale.ROOT, "%.2f", tel.getMoveLatencyMs()),
+                    String.format(Locale.ROOT, "%.2f", tel.getWorldLatencyMs()),
+                    String.format(Locale.ROOT, "%.2f", tel.getVsyncWaitMs()),
                     vulkanRenderer.getSwapchainWidth(),
                     vulkanRenderer.getSwapchainHeight(),
                     vulkanRenderer.getActivePresentModeName(),
@@ -712,33 +837,40 @@ public final class AsyncWarpController {
         };
         String capStr = cfg.getArtificialWorldFpsCap() > 0 ? (cfg.getArtificialWorldFpsCap() + " FPS") : "OFF";
         String targetStr = switch (cfg.getTargetWarpFps()) {
-            case -1 -> "FIFO VSync" + (vulkanRenderer.isPresentWaitEnabled() ? "+Wait" : "");
-            case 0 -> "Auto (" + vulkanRenderer.getActivePresentModeName() + " x" + vulkanRenderer.getSwapchainImageCount() + ")";
+            case AsyncWarpConfig.TARGET_FPS_1TO1_SYNC -> "1:1 Low-Latency";
+            case AsyncWarpConfig.TARGET_FPS_FIFO_VSYNC -> "FIFO VSync" + (vulkanRenderer.isPresentWaitEnabled() ? "+Wait" : "");
+            case AsyncWarpConfig.TARGET_FPS_AUTO_MONITOR -> "Auto (" + vulkanRenderer.getActivePresentModeName() + " x" + vulkanRenderer.getSwapchainImageCount() + ")";
             default -> cfg.getTargetWarpFps() + " FPS (" + vulkanRenderer.getActivePresentModeName() + ")";
         };
+        String shaderTag = IrisCompat.isShaderPackInUse()
+                ? ("Iris: " + IrisCompat.getActiveShaderPackName())
+                : (IrisCompat.isIrisLoaded() ? "Iris: OFF" : "Vanilla");
+        LatencyTelemetry tel = LatencyTelemetry.get();
 
         lines.add(String.format(Locale.ROOT,
-                "[AsyncWarp] %s | %s (F6) | Overscan +%d%% (F7: %dx%d) | %s",
+                "[AsyncWarp] %s | %s (F6) | Overscan +%d%% (F7: %dx%d) | %s | %s",
                 cfg.isEnabled() ? "ON" : "OFF",
                 modeStr,
                 cfg.getOverscanPercent(),
                 currentWorldW > 0 ? currentWorldW : vulkanRenderer.getSwapchainWidth(),
                 currentWorldH > 0 ? currentWorldH : vulkanRenderer.getSwapchainHeight(),
+                shaderTag,
                 vulkanRenderer.getDeviceName()));
         lines.add(String.format(Locale.ROOT,
                 "[AsyncWarp] World: %.1f FPS (F9:%s) | Warp: %.1f FPS [%s]",
                 worldFps, capStr, vulkanRenderer.getWarpFps(), targetStr));
         lines.add(String.format(Locale.ROOT,
-                "[AsyncWarp] GPU Warp: %.3f ms (Wait: %.2f ms) | GL Blit: %.3f ms | p99: %.2f ms",
-                vulkanRenderer.getEwmaGpuTimestampMs(),
-                vulkanRenderer.getEwmaComputeMs(),
-                mailbox.getLastBlitMs(),
-                vulkanRenderer.getP99FrameIntervalMs()));
+                "[AsyncWarp] Latency(ms): Look=%.1f | Move=%.1f | World=%.1f | VSync=%.1f | ~%.0fMB",
+                tel.getLookLatencyMs(),
+                tel.getMoveLatencyMs(),
+                tel.getWorldLatencyMs(),
+                tel.getVsyncWaitMs(),
+                tel.getVramEstimateMb()));
         lines.add(String.format(Locale.ROOT,
-                "[AsyncWarp] Rot: yaw=%+.2f pitch=%+.2f | Pos6DoF: %.3f blk | Path: %s | Raw=%d",
-                vulkanRenderer.getLastYawDeltaDeg(),
-                vulkanRenderer.getLastPitchDeltaDeg(),
-                vulkanRenderer.getLastPosDeltaLen(),
+                "[AsyncWarp] GPU Warp: %.3f ms | GL Blit: %.3f ms | p99: %.2f ms | Path: %s | Raw=%d",
+                vulkanRenderer.getEwmaGpuTimestampMs(),
+                mailbox.getLastBlitMs(),
+                vulkanRenderer.getP99FrameIntervalMs(),
                 vulkanRenderer.getLastActivePathName(),
                 rawInput.getRawEventCount()));
     }
@@ -759,6 +891,7 @@ public final class AsyncWarpController {
             mailbox.destroyOnRenderThread(vulkanRenderer != null ? vulkanRenderer.getDevice() : null);
             mailbox = null;
         }
+        irisHandExtractor.destroy();
         destroySplitTargets();
         if (vulkanRenderer != null) {
             vulkanRenderer.destroyVulkanCore();

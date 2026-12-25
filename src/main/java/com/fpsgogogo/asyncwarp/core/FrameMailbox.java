@@ -399,6 +399,10 @@ public final class FrameMailbox {
         this.anyGlSemPending.set(false);
     }
 
+    public boolean isAnyGlSemPending() {
+        return this.anyGlSemPending.get();
+    }
+
     public boolean hasPublishedFrame() {
         return this.activeSet != null && this.latestPublishedSlot >= 0;
     }

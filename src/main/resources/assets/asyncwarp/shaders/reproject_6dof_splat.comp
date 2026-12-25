@@ -61,8 +61,8 @@ void main() {
     }
 
     float d = texelFetch(uSrcDepth, glPx, 0).r;
-    // Skip sky pixels (d == 1.0) so sky never occludes foreground geometry
-    if (d >= 0.99999 || d <= 0.0) {
+    // Skip sky pixels (d == 1.0) and Iris masked hand hole sentinels (d <= 1e-5)
+    if (d >= 0.99999 || d <= 1e-5) {
         return;
     }
 
@@ -103,7 +103,7 @@ void main() {
     if (!isHist && glPx.x + 1 < srcW && glPx.y + 1 < srcH) {
         float dR = texelFetch(uSrcDepth, glPx + ivec2(1, 0), 0).r;
         float dU = texelFetch(uSrcDepth, glPx + ivec2(0, 1), 0).r;
-        if (dR < 0.99999 && dU < 0.99999) {
+        if (dR < 0.99999 && dR > 1e-5 && dU < 0.99999 && dU > 1e-5) {
             float zSrc = -pSrc.z;
             float zR = -unprojectView(glPx + ivec2(1, 0), dR, invSrcSize, invProj).z;
             float zU = -unprojectView(glPx + ivec2(0, 1), dU, invSrcSize, invProj).z;

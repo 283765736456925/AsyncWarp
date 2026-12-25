@@ -1,5 +1,6 @@
 package com.fpsgogogo.asyncwarp.input;
 
+import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
 import com.fpsgogogo.asyncwarp.win32.Win32Util;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -115,12 +116,14 @@ public final class RawInputMouseTracker {
                                 int dx = rawBuf.getInt(OFFSET_RAWMOUSE_LASTX);
                                 int dy = rawBuf.getInt(OFFSET_RAWMOUSE_LASTY);
                                 if (dx != 0 || dy != 0) {
+                                    long evNow = System.nanoTime();
                                     rawTotalDx.addAndGet(dx);
                                     rawTotalDy.addAndGet(dy);
                                     pendingForMcDx.addAndGet(dx);
                                     pendingForMcDy.addAndGet(dy);
-                                    lastRawEventNanos.set(System.nanoTime());
+                                    lastRawEventNanos.set(evNow);
                                     rawEventCount.incrementAndGet();
+                                    LatencyTelemetry.get().recordRawInputTick(evNow);
                                 }
                             }
                         }
