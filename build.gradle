@@ -1,0 +1,166 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'net.neoforged.moddev' version '2.0.151'
+    id 'idea'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+repositories {
+    maven {
+        name = 'localPclReadOnly'
+        url = uri('E:/games/pcl/.minecraft/libraries')
+    }
+    maven {
+        name = 'aliyunPublic'
+        url = 'https://maven.aliyun.com/repository/public'
+    }
+    mavenCentral()
+}
+
+// Prioritize read-only local cache & Aliyun mirror before remote defaults, keeping official NeoForged/Mojang repos as fallback.
+afterEvaluate {
+    def aliyun = repositories.findByName('aliyunPublic')
+    if (aliyun != null) {
+        repositories.remove(aliyun)
+        repositories.addFirst(aliyun)
+    }
+    def localPcl = repositories.findByName('localPclReadOnly')
+    if (localPcl != null) {
+        repositories.remove(localPcl)
+        repositories.addFirst(localPcl)
+    }
+}
+
+neoForge {
+    version = project.neo_version
+
+    parchment {
+        mappingsVersion = project.parchment_mappings_version
+        minecraftVersion = project.parchment_minecraft_version
+    }
+
+    runs {
+        client {
+            client()
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            if (project.findProperty('exitAfterSelfCheck') == 'true') {
+                systemProperty 'asyncwarp.exitAfterSelfCheck', 'true'
+            }
+        }
+
+        configureEach {
+            systemProperty 'forge.logging.markers', 'REGISTRIES'
+            logLevel = org.slf4j.event.Level.INFO
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+configurations {
+    runtimeClasspath.extendsFrom localRuntime
+    probeRuntime {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+}
+
+dependencies {
+    implementation platform("org.lwjgl:lwjgl-bom:${lwjgl_version}")
+
+    // Compile-time access to Vulkan & Shaderc bindings (not bundled by MC 1.21.1)
+    implementation "org.lwjgl:lwjgl-vulkan:${lwjgl_version}"
+    implementation "org.lwjgl:lwjgl-shaderc:${lwjgl_version}"
+
+    // Expose to ModDevGradle runClient classpath in dev
+    additionalRuntimeClasspath "org.lwjgl:lwjgl-vulkan:${lwjgl_version}"
+    additionalRuntimeClasspath "org.lwjgl:lwjgl-shaderc:${lwjgl_version}"
+    additionalRuntimeClasspath "org.lwjgl:lwjgl-shaderc:${lwjgl_version}:natives-windows"
+
+    // Bundle into final mod jar via NeoForge Jar-in-Jar for ATM10 deployment
+    jarJar("org.lwjgl:lwjgl-vulkan:${lwjgl_version}") {
+        version {
+            strictly "[3.3.0,4.0.0)"
+            prefer "${lwjgl_version}"
+        }
+    }
+    jarJar("org.lwjgl:lwjgl-shaderc:${lwjgl_version}") {
+        version {
+            strictly "[3.3.0,4.0.0)"
+            prefer "${lwjgl_version}"
+        }
+    }
+    jarJar("org.lwjgl:lwjgl-shaderc:${lwjgl_version}:natives-windows") {
+        version {
+            strictly "[3.3.0,4.0.0)"
+            prefer "${lwjgl_version}"
+        }
+    }
+
+    // Minimal standalone LWJGL runtime for the 1-second GL/VK interop probe task
+    probeRuntime platform("org.lwjgl:lwjgl-bom:${lwjgl_version}")
+    probeRuntime "org.lwjgl:lwjgl:${lwjgl_version}"
+    probeRuntime "org.lwjgl:lwjgl:${lwjgl_version}:natives-windows"
+    probeRuntime "org.lwjgl:lwjgl-glfw:${lwjgl_version}"
+    probeRuntime "org.lwjgl:lwjgl-glfw:${lwjgl_version}:natives-windows"
+    probeRuntime "org.lwjgl:lwjgl-opengl:${lwjgl_version}"
+    probeRuntime "org.lwjgl:lwjgl-opengl:${lwjgl_version}:natives-windows"
+    probeRuntime "org.lwjgl:lwjgl-vulkan:${lwjgl_version}"
+    probeRuntime "org.lwjgl:lwjgl-shaderc:${lwjgl_version}"
+    probeRuntime "org.lwjgl:lwjgl-shaderc:${lwjgl_version}:natives-windows"
+    probeRuntime "org.slf4j:slf4j-api:2.0.9"
+    probeRuntime "org.slf4j:slf4j-simple:2.0.9"
+}
+
+var generateModMetadata = tasks.register("generateModMetadata", ProcessResources) {
+    var replaceProperties = [
+            minecraft_version      : minecraft_version,
+            minecraft_version_range: minecraft_version_range,
+            neo_version            : neo_version,
+            loader_version_range   : loader_version_range,
+            mod_id                 : mod_id,
+            mod_name               : mod_name,
+            mod_license            : mod_license,
+            mod_version            : mod_version,
+    ]
+    inputs.properties replaceProperties
+    expand replaceProperties
+    from "src/main/templates"
+    into "build/generated/sources/modMetadata"
+}
+
+sourceSets.main.resources.srcDir generateModMetadata
+neoForge.ideSyncTask generateModMetadata
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.register('runInteropProbe', JavaExec) {
+    group = 'verification'
+    description = 'Runs a standalone hidden-window GL<->Vulkan zero-copy interop & shaderc probe.'
+    dependsOn tasks.named('classes')
+    classpath = sourceSets.main.output + configurations.probeRuntime
+    mainClass = 'com.fpsgogogo.asyncwarp.probe.StandaloneProbeMain'
+    jvmArgs '-Dorg.slf4j.simpleLogger.defaultLogLevel=info'
+}
+
+idea {
+    module {
+        downloadSources = true
+        downloadJavadoc = true
+    }
+}
