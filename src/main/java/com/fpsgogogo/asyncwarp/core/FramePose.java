@@ -48,6 +48,14 @@ public final class FramePose {
     public final Matrix4f invWorldProjWithBob;
     public final Matrix4f baseProjWithBob;
     public final Matrix4f invBaseProjWithBob;
+    public final boolean hasFactorizableBob;
+    public final Matrix4f capturedBobMat;
+    public final Matrix4f baseProjNoBob;
+
+    // Captured dynamic FOV snapshot for 165Hz FOV-effect interpolation (sprinting, speed, bow, etc.)
+    public final boolean hasFactorizableFov;
+    public final double capturedFovDeg;
+    public final float capturedFovMod;
 
     // Exact MC-consumed mouse counter snapshot at the moment this world frame was rendered
     public final double mcTotalDxAtCapture;
@@ -76,6 +84,11 @@ public final class FramePose {
             float nearPlane,
             float farPlane,
             Matrix4f worldProjWithBob,
+            boolean hasFactorizableBob,
+            Matrix4f capturedBobMat,
+            boolean hasFactorizableFov,
+            double capturedFovDeg,
+            float capturedFovMod,
             double mcTotalDxAtCapture,
             double mcTotalDyAtCapture
     ) {
@@ -111,6 +124,18 @@ public final class FramePose {
         this.baseProjWithBob = new Matrix4f().scaling(this.scaleX, this.scaleY, 1.0f).mul(this.worldProjWithBob);
         this.invBaseProjWithBob = new Matrix4f(this.baseProjWithBob).invert();
 
+        this.hasFactorizableBob = hasFactorizableBob && capturedBobMat != null;
+        this.capturedBobMat = this.hasFactorizableBob ? new Matrix4f(capturedBobMat) : new Matrix4f().identity();
+        this.baseProjNoBob = this.hasFactorizableBob
+                ? new Matrix4f(this.baseProjWithBob).mul(new Matrix4f(this.capturedBobMat).invert())
+                : new Matrix4f(this.baseProjWithBob);
+
+        this.hasFactorizableFov = hasFactorizableFov
+                && Double.isFinite(capturedFovDeg) && capturedFovDeg > 5.0 && capturedFovDeg < 170.0
+                && Float.isFinite(capturedFovMod) && capturedFovMod > 0.05f;
+        this.capturedFovDeg = this.hasFactorizableFov ? capturedFovDeg : 70.0;
+        this.capturedFovMod = this.hasFactorizableFov ? capturedFovMod : 1.0f;
+
         this.mcTotalDxAtCapture = mcTotalDxAtCapture;
         this.mcTotalDyAtCapture = mcTotalDyAtCapture;
     }
@@ -132,6 +157,8 @@ public final class FramePose {
                 0, 0,
                 0.05f, 256.0f,
                 new Matrix4f().identity(),
+                false, new Matrix4f().identity(),
+                false, 70.0, 1.0f,
                 0.0, 0.0
         );
     }

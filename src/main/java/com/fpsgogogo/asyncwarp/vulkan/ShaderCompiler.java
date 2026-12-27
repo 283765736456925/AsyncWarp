@@ -1,5 +1,6 @@
 package com.fpsgogogo.asyncwarp.vulkan;
 
+import org.lwjgl.system.Configuration;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.shaderc.Shaderc;
 import org.slf4j.Logger;
@@ -18,6 +19,8 @@ import java.security.MessageDigest;
  */
 public final class ShaderCompiler {
     private static final String RESOURCE_PREFIX = "/assets/asyncwarp/shaders/";
+    private static final String BUNDLED_WIN64_SHADERC = "/assets/asyncwarp/natives/windows/x64/shaderc.dll";
+    private static volatile boolean nativeConfigured = false;
 
     private final Path diskShaderDir;
     private final Logger log;
@@ -25,6 +28,52 @@ public final class ShaderCompiler {
     public ShaderCompiler(Path gameDir, Logger log) {
         this.diskShaderDir = gameDir.resolve("config").resolve("asyncwarp").resolve("shaders");
         this.log = log;
+        ensureShadercNativeConfigured(gameDir, log);
+    }
+
+    private static synchronized void ensureShadercNativeConfigured(Path gameDir, Logger log) {
+        if (nativeConfigured || Configuration.SHADERC_LIBRARY_NAME.get() != null) {
+            return;
+        }
+        String os = System.getProperty("os.name", "");
+        String arch = System.getProperty("os.arch", "");
+        if (os.length() < 7 || !os.regionMatches(true, 0, "Windows", 0, 7) || !arch.contains("64")) {
+            return;
+        }
+        try (InputStream in = ShaderCompiler.class.getResourceAsStream(BUNDLED_WIN64_SHADERC)) {
+            if (in == null) {
+                return;
+            }
+            byte[] bytes = in.readAllBytes();
+            String bundledHash = sha256HexBytes(bytes);
+            Path nativesDir = gameDir.resolve("config").resolve("asyncwarp").resolve("natives");
+            Path dllPath = nativesDir.resolve("shaderc-3.3.3.dll");
+            Path hashPath = nativesDir.resolve("shaderc-3.3.3.dll.sha256");
+            Files.createDirectories(nativesDir);
+
+            boolean needWrite = true;
+            if (Files.exists(dllPath) && Files.exists(hashPath)) {
+                try {
+                    long size = Files.size(dllPath);
+                    String existingHash = Files.readString(hashPath, StandardCharsets.UTF_8).trim();
+                    if (size == bytes.length && bundledHash.equals(existingHash)) {
+                        needWrite = false;
+                    }
+                } catch (IOException ignored) {
+                    needWrite = true;
+                }
+            }
+            if (needWrite) {
+                Files.write(dllPath, bytes);
+                Files.writeString(hashPath, bundledHash, StandardCharsets.UTF_8);
+            }
+            String absPath = dllPath.toAbsolutePath().toString();
+            Configuration.SHADERC_LIBRARY_NAME.set(absPath);
+            nativeConfigured = true;
+            log.info("[AsyncWarp][Shader] Configured bundled shaderc native: {}", absPath);
+        } catch (IOException e) {
+            log.warn("[AsyncWarp][Shader] Failed extracting bundled shaderc native: {}", e.getMessage());
+        }
     }
 
     /**
@@ -155,16 +204,20 @@ public final class ShaderCompiler {
     }
 
     private static String sha256Hex(String text) {
+        return sha256HexBytes(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String sha256HexBytes(byte[] data) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] dig = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            byte[] dig = md.digest(data);
             StringBuilder sb = new StringBuilder(dig.length * 2);
             for (byte b : dig) {
                 sb.append(String.format("%02x", b));
             }
             return sb.toString();
         } catch (Exception e) {
-            return Integer.toHexString(text.hashCode());
+            return Integer.toHexString(java.util.Arrays.hashCode(data));
         }
     }
 }

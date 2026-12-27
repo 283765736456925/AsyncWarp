@@ -71,10 +71,10 @@ public final class AsyncWarpConfig {
     private volatile double lateLatchLeadMs = 0.0;
 
     /**
-     * Optional world-thread PRE_WARP alignment: avoids submitting a new GL world frame while the
-     * previous GL->VK semaphore is still pending, preventing render-queue latency buildup.
+     * Smooth uncapped world refresh-rate ceiling + short Vulkan submit-window yield:
+     * caps OpenGL at display/warp refresh rate on light scenes without quantizing <refreshHz gameplay frames.
      */
-    private volatile boolean worldPreWarpAlign = false;
+    private volatile boolean worldPreWarpAlign = true;
 
     /**
      * Artificial world FPS cap for testing (cycled via F9: 0=OFF, 10, 20, 30).
@@ -93,7 +93,10 @@ public final class AsyncWarpConfig {
     private volatile long lastKnownModifiedMs = 0L;
     private long lastPollNanos = 0L;
 
+    private static final int CURRENT_CONFIG_VERSION = 2;
+
     private static final class ConfigDto {
+        int configVersion = 1;
         boolean enabled = true;
         String reprojectionMode = "DOF_6";
         int overscanPercent = 30;
@@ -102,7 +105,7 @@ public final class AsyncWarpConfig {
         boolean pushPullHoleFill = true;
         int targetWarpFps = 0;
         double lateLatchLeadMs = 0.0;
-        boolean worldPreWarpAlign = false;
+        boolean worldPreWarpAlign = true;
         int artificialWorldFpsCap = 0;
         boolean showF3Gantt = true;
         boolean shaderHotReload = true;
@@ -182,19 +185,32 @@ public final class AsyncWarpConfig {
         this.pushPullHoleFill = dto.pushPullHoleFill;
         setTargetWarpFps(dto.targetWarpFps);
         setLateLatchLeadMs(dto.lateLatchLeadMs);
-        this.worldPreWarpAlign = dto.worldPreWarpAlign;
+        boolean migrated = false;
+        if (dto.configVersion < CURRENT_CONFIG_VERSION) {
+            this.worldPreWarpAlign = true;
+            migrated = true;
+            LOG.info("[AsyncWarp][Config] Migrated config v{} -> v{} (enabled worldPreWarpAlign=true).",
+                    dto.configVersion, CURRENT_CONFIG_VERSION);
+        } else {
+            this.worldPreWarpAlign = dto.worldPreWarpAlign;
+        }
         this.artificialWorldFpsCap = Math.max(0, Math.min(240, dto.artificialWorldFpsCap));
         this.showF3Gantt = dto.showF3Gantt;
         this.shaderHotReload = dto.shaderHotReload;
-        this.lastKnownModifiedMs = Files.getLastModifiedTime(file).toMillis();
+        if (migrated) {
+            saveToDiskLocked(file);
+        } else {
+            this.lastKnownModifiedMs = Files.getLastModifiedTime(file).toMillis();
+        }
 
-        LOG.info("[AsyncWarp][Config] {} config.json: enabled={}, mode={}, overscan=+{}%, targetWarpFps={}, showF3Gantt={}",
+        LOG.info("[AsyncWarp][Config] {} config.json: enabled={}, mode={}, overscan=+{}%, targetWarpFps={}, worldPreWarpAlign={}, showF3Gantt={}",
                 initial ? "Loaded" : "Hot-reloaded",
-                enabled, reprojectionMode, overscanPercent, targetWarpFps, showF3Gantt);
+                enabled, reprojectionMode, overscanPercent, targetWarpFps, worldPreWarpAlign, showF3Gantt);
     }
 
     private void saveToDiskLocked(Path file) throws IOException {
         ConfigDto dto = new ConfigDto();
+        dto.configVersion = CURRENT_CONFIG_VERSION;
         dto.enabled = this.enabled;
         dto.reprojectionMode = this.reprojectionMode.name();
         dto.overscanPercent = this.overscanPercent;

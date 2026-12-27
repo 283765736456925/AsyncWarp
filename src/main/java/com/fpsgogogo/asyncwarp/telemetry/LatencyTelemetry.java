@@ -104,7 +104,7 @@ public final class LatencyTelemetry {
             long lateLatchNs,
             long rawEventNs,
             long worldRenderStartNs,
-            double paceAndAcquireWaitMs,
+            double scanoutAndFenceWaitMs,
             double gpuExecMs,
             double totalWaitAndFenceMs,
             boolean is6DoFActive,
@@ -124,8 +124,8 @@ public final class LatencyTelemetry {
         wMs = clamp(wMs, 0.1, 1000.0);
         worldLatencyMs = ewma(worldLatencyMs, wMs, 0.08);
 
-        // 4. VSync / Pacing / Compositor Wait: non-GPU wait time per warp cycle
-        double waitMs = Math.max(0.0, paceAndAcquireWaitMs + Math.max(0.0, totalWaitAndFenceMs - gpuExecMs));
+        // 4. VSync / Scanout / Non-GPU Wait: strictly excludes intentional pre-input JIT VBlank sleep!
+        double waitMs = Math.max(0.0, scanoutAndFenceWaitMs);
         waitMs = clamp(waitMs, 0.0, 200.0);
         vsyncWaitMs = ewma(vsyncWaitMs, waitMs, 0.08);
 

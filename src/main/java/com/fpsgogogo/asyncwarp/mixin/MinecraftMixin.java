@@ -1,7 +1,10 @@
 package com.fpsgogogo.asyncwarp.mixin;
 
 import com.fpsgogogo.asyncwarp.core.AsyncWarpController;
+import com.fpsgogogo.asyncwarp.core.DeltaTrackerTimerAccess;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.Window;
 import net.minecraft.client.DeltaTracker;
@@ -43,6 +46,29 @@ public abstract class MinecraftMixin {
     }
 
     /**
+     * Captures the exact wall-clock instant when DeltaTracker.Timer#advanceTime runs so
+     * CameraTrajectoryTracker can PLL-lock tickOriginNanos without integer-ms velocity sawtooth.
+     */
+    @WrapOperation(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/DeltaTracker$Timer;advanceTime(JZ)I"
+            )
+    )
+    private int asyncwarp$captureTimerAdvance(
+            DeltaTracker.Timer timer, long timeMs, boolean advanceGameTime, Operation<Integer> original) {
+        AsyncWarpController controller = AsyncWarpController.get();
+        controller.resetSkippedLoopFlag();
+        long nowNs = System.nanoTime();
+        int ticks = original.call(timer, timeMs, advanceGameTime);
+        if (advanceGameTime) {
+            controller.onTimerAdvanced(timeMs, nowNs, ticks);
+        }
+        return ticks;
+    }
+
+    /**
      * Phase-locks CameraTrajectoryTracker to Minecraft's DeltaTracker right after the client tick loop.
      */
     @Inject(
@@ -58,9 +84,31 @@ public abstract class MinecraftMixin {
     }
 
     /**
-     * Non-tick-blocking F9 artificial world FPS cap: skips gameRenderer.render() on non-world iterations
-     * so 20Hz game ticks, WASD movement, and 6DoF trajectory remain silky-smooth even at 10 FPS world cap!
+     * Non-tick-blocking world render gate: decides before RenderFrameEvent.Pre whether to run this
+     * render frame or skip it so 20Hz game ticks, WASD movement, and 6DoF trajectory stay smooth.
      */
+    @Inject(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/neoforged/neoforge/client/ClientHooks;fireRenderFramePre(Lnet/minecraft/client/DeltaTracker;)V"
+            )
+    )
+    private void asyncwarp$evaluateWorldRenderGate(boolean renderLevel, CallbackInfo ci) {
+        AsyncWarpController.get().beginWorldRenderGate((Minecraft) (Object) this, renderLevel);
+    }
+
+    @WrapWithCondition(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/neoforged/neoforge/client/ClientHooks;fireRenderFramePre(Lnet/minecraft/client/DeltaTracker;)V"
+            )
+    )
+    private boolean asyncwarp$gateRenderFramePre(DeltaTracker deltaTracker) {
+        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
+    }
+
     @WrapWithCondition(
             method = "runTick",
             at = @At(
@@ -69,7 +117,18 @@ public abstract class MinecraftMixin {
             )
     )
     private boolean asyncwarp$gateWorldRenderForTestCap(GameRenderer gameRenderer, DeltaTracker deltaTracker, boolean renderLevel) {
-        return AsyncWarpController.get().beginWorldRenderGate((Minecraft) (Object) this, renderLevel);
+        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
+    }
+
+    @WrapWithCondition(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/neoforged/neoforge/client/ClientHooks;fireRenderFramePost(Lnet/minecraft/client/DeltaTracker;)V"
+            )
+    )
+    private boolean asyncwarp$gateRenderFramePost(DeltaTracker deltaTracker) {
+        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
     }
 
     @WrapWithCondition(
@@ -98,12 +157,14 @@ public abstract class MinecraftMixin {
     )
     private boolean asyncwarp$pollEventsOnSkippedWorldLoop(Window win) {
         AsyncWarpController controller = AsyncWarpController.get();
-        if (controller.wasWorldRenderSkippedThisLoop()) {
+        boolean skipped = controller.wasWorldRenderSkippedThisLoop();
+        ((DeltaTrackerTimerAccess) this.timer).asyncwarp$onRenderLoopCompleted(skipped);
+        if (skipped) {
             // Cancel Minecraft's `this.frames++` later in runTick so F3 top-left FPS shows true world FPS (10/20/30)
             this.frames--;
-            // Keep GLFW keyboard/mouse/window events responsive at ~500Hz while waiting for next capped world frame
+            // Keep GLFW keyboard/mouse/window events responsive while waiting for next capped or GPU-ready world frame
             GLFW.glfwPollEvents();
-            LockSupport.parkNanos(1_500_000L);
+            LockSupport.parkNanos(controller.getSkippedLoopParkNanos());
             return false;
         }
         return true;
@@ -117,7 +178,7 @@ public abstract class MinecraftMixin {
             )
     )
     private boolean asyncwarp$skipVanillaFpsLimiterOnSkippedLoop(int limit) {
-        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
+        return !AsyncWarpController.get().shouldBypassBlockingVanillaFpsLimiter();
     }
 
     @Inject(method = "resizeDisplay", at = @At("TAIL"))

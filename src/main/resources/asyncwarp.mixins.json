@@ -4,6 +4,7 @@
   "package": "com.fpsgogogo.asyncwarp.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "DeltaTrackerTimerMixin",
     "GameRendererMixin",
     "GlStateManagerMixin",
     "LevelRendererMixin",

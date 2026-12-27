@@ -11,7 +11,14 @@ import org.lwjgl.opengl.GL11;
  */
 public final class OverlayHudTarget extends TextureTarget {
     public OverlayHudTarget(int width, int height) {
+        this(width, height, false);
+    }
+
+    public OverlayHudTarget(int width, int height, boolean enableStencil) {
         super(width, height, true, false);
+        if (enableStencil) {
+            this.enableStencil();
+        }
         this.setClearColor(0.0F, 0.0F, 0.0F, 0.0F);
     }
 
@@ -21,6 +28,12 @@ public final class OverlayHudTarget extends TextureTarget {
         GlStateManager._depthMask(true);
         GlStateManager._clearColor(0.0F, 0.0F, 0.0F, 0.0F);
         GlStateManager._clearDepth(1.0);
-        GlStateManager._clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, false);
+        int clearMask = GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT;
+        if (this.isStencilEnabled()) {
+            GL11.glStencilMask(0xFF);
+            GL11.glClearStencil(0);
+            clearMask |= GL11.GL_STENCIL_BUFFER_BIT;
+        }
+        GlStateManager._clear(clearMask, false);
     }
 }

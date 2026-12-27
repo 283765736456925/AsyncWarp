@@ -8,6 +8,7 @@ import com.fpsgogogo.asyncwarp.core.SharedFrameSlot;
 import com.fpsgogogo.asyncwarp.input.RawInputMouseTracker;
 import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
 import com.fpsgogogo.asyncwarp.win32.Win32Util;
+import com.fpsgogogo.asyncwarp.win32.Win32VBlankClock;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
@@ -15,8 +16,10 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.Configuration;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.EXTGlobalPriority;
 import org.lwjgl.vulkan.KHRExternalMemoryWin32;
 import org.lwjgl.vulkan.KHRExternalSemaphoreWin32;
+import org.lwjgl.vulkan.KHRGlobalPriority;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentWait;
 import org.lwjgl.vulkan.KHRSurface;
@@ -43,9 +46,11 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkDeviceCreateInfo;
 import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
+import org.lwjgl.vulkan.VkDeviceQueueGlobalPriorityCreateInfoKHR;
 import org.lwjgl.vulkan.VkExtensionProperties;
 import org.lwjgl.vulkan.VkFenceCreateInfo;
 import org.lwjgl.vulkan.VkImageBlit;
+import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageCreateInfo;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
@@ -56,6 +61,7 @@ import org.lwjgl.vulkan.VkMemoryAllocateInfo;
 import org.lwjgl.vulkan.VkMemoryRequirements;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
+import org.lwjgl.vulkan.VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceIDProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
@@ -68,7 +74,9 @@ import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkQueue;
+import org.lwjgl.vulkan.VkQueueFamilyGlobalPriorityPropertiesKHR;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
+import org.lwjgl.vulkan.VkQueueFamilyProperties2;
 import org.lwjgl.vulkan.VkSamplerCreateInfo;
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
@@ -172,6 +180,7 @@ public final class VulkanWarpRenderer {
     private final AtomicInteger requestedSwapchainGen = new AtomicInteger(1);
     private int appliedSwapchainGen = 0;
     private final AtomicInteger monitorRefreshHz = new AtomicInteger(165);
+    private final AtomicBoolean onPrimaryMonitor = new AtomicBoolean(true);
 
     private Thread thread;
     private volatile Throwable initFailure;
@@ -186,8 +195,12 @@ public final class VulkanWarpRenderer {
     private int presentQueueFamily = -1;
     private int computeQueueFamily = -1;
     private boolean dedicatedComputeQueue = false;
+    private boolean usingAsyncComputeQueue = false;
+    private boolean separateWatcherQueue = false;
+    private String activeGlobalPriorityName = "default";
     private VkQueue presentQueue;
     private VkQueue computeQueue;
+    private VkQueue glSyncWatcherQueue;
 
     private boolean presentWaitEnabled = false;
     private float timestampPeriodNs = 1.0f;
@@ -254,7 +267,16 @@ public final class VulkanWarpRenderer {
     private long lastPresentId = 0L;
     private long lastVblankNanos = 0L;
     private double ewmaRefreshPeriodNs = 1_000_000_000.0 / 165.0;
-    private long lastSyncedExportCount = -1L;
+    private long lastSyncedCompletedCount = -1L;
+    private final long[] vblankScratch = new long[2];
+    private long lastTargetVBlankNs = 0L;
+    private boolean lastCycleUsedVBlank = false;
+    private long lastCycleTargetVBlankNs = 0L;
+    private boolean loggedVBlankActive = false;
+    private volatile boolean warpSubmitBusy = false;
+    private double wallWorkEnvelopeMs = 1.6;
+    private volatile long missedVBlanks = 0L;
+    private volatile double lastLeadMs = 2.0;
 
     // Telemetry
     private volatile double warpFps = 0.0;
@@ -296,7 +318,7 @@ public final class VulkanWarpRenderer {
         this.rawInput = rawInput;
         this.trajectory = trajectory;
         this.shaderCompiler = new ShaderCompiler(gameDir, log);
-        this.debugDumpDir = gameDir.resolve("phase2_test");
+        this.debugDumpDir = gameDir.resolve(Boolean.getBoolean("asyncwarp.phase4Atm10Test") ? "phase4_test" : "phase2_test");
         this.log = log;
         for (int i = 0; i < PYR_LEVELS; i++) {
             pyrColor[i] = new GpuImage();
@@ -365,6 +387,18 @@ public final class VulkanWarpRenderer {
             monitorRefreshHz.set(hz);
         }
     }
+
+    public void setOnPrimaryMonitor(boolean primary) {
+        this.onPrimaryMonitor.set(primary);
+    }
+
+    public boolean isUsingAsyncComputeQueue() { return usingAsyncComputeQueue; }
+    public boolean isSeparateWatcherQueue() { return separateWatcherQueue; }
+    public String getActiveGlobalPriorityName() { return activeGlobalPriorityName; }
+    public boolean isWarpSubmitBusy() { return warpSubmitBusy; }
+    public int getMonitorRefreshHz() { return Math.max(30, monitorRefreshHz.get()); }
+    public long getMissedVBlanks() { return missedVBlanks; }
+    public double getLastLeadMs() { return lastLeadMs; }
 
     public VkPhysicalDevice getPhysicalDevice() { return physicalDevice; }
     public VkDevice getDevice() { return device; }
@@ -520,17 +554,41 @@ public final class VulkanWarpRenderer {
                 }
             }
 
-            findQueueFamilies(stack);
+            // Choose swapchain format first so Tier 1 Async Compute knows if vkCmdCopyImage + BGRA swizzle applies
             chooseSurfaceFormat(stack);
-            // Run compute + blit + present on Graphics+Compute+Present queue family (QF0 on CMP 40HX)
+            int warpQueueCount = findQueueFamilies(stack);
+            boolean twoQueues = warpQueueCount >= 2;
             this.computeQueueFamily = this.presentQueueFamily;
-            this.dedicatedComputeQueue = false;
+            this.dedicatedComputeQueue = this.usingAsyncComputeQueue || twoQueues;
+            this.separateWatcherQueue = twoQueues;
+
+            // Optional KHR_global_priority: enable HIGH only if extension exists and driver lists HIGH for this queue family
+            long queueCreatePNext = 0L;
+            this.activeGlobalPriorityName = "default";
+            if (devExts.contains(KHRGlobalPriority.VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)) {
+                VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR qGpFeat =
+                        VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR.calloc(stack)
+                                .sType(KHRGlobalPriority.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR);
+                VkPhysicalDeviceFeatures2 qGpFeats2 = VkPhysicalDeviceFeatures2.calloc(stack)
+                        .sType(VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                        .pNext(qGpFeat.address());
+                VK11.vkGetPhysicalDeviceFeatures2(physicalDevice, qGpFeats2);
+                if (qGpFeat.globalPriorityQuery() && supportsGlobalPriorityHigh(stack, presentQueueFamily)) {
+                    enabledDevExts.add(KHRGlobalPriority.VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+                    VkDeviceQueueGlobalPriorityCreateInfoKHR gpCi = VkDeviceQueueGlobalPriorityCreateInfoKHR.calloc(stack)
+                            .sType(KHRGlobalPriority.VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR)
+                            .globalPriority(EXTGlobalPriority.VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR);
+                    queueCreatePNext = gpCi.address();
+                    this.activeGlobalPriorityName = "HIGH";
+                }
+            }
 
             VkDeviceQueueCreateInfo.Buffer queueCis = VkDeviceQueueCreateInfo.calloc(1, stack);
             queueCis.get(0)
                     .sType(VK10.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+                    .pNext(queueCreatePNext)
                     .queueFamilyIndex(presentQueueFamily)
-                    .pQueuePriorities(stack.floats(1.0f));
+                    .pQueuePriorities(twoQueues ? stack.floats(1.0f, 0.0f) : stack.floats(1.0f));
 
             PointerBuffer ppDevExts = stack.mallocPointer(enabledDevExts.size());
             for (String e : enabledDevExts) {
@@ -545,16 +603,32 @@ public final class VulkanWarpRenderer {
                     .ppEnabledExtensionNames(ppDevExts);
 
             PointerBuffer pDev = stack.mallocPointer(1);
-            checkVk(VK10.vkCreateDevice(physicalDevice, devCi, null, pDev), "vkCreateDevice");
+            int devRes = VK10.vkCreateDevice(physicalDevice, devCi, null, pDev);
+            if ((devRes == KHRGlobalPriority.VK_ERROR_NOT_PERMITTED_KHR
+                    || devRes == EXTGlobalPriority.VK_ERROR_NOT_PERMITTED_EXT)
+                    && queueCreatePNext != 0L) {
+                log.warn("[AsyncWarp][VK] Queue global priority HIGH not permitted by driver/OS ({}); retrying with default priority.", devRes);
+                queueCis.get(0).pNext(0L);
+                this.activeGlobalPriorityName = "default(not-permitted)";
+                devRes = VK10.vkCreateDevice(physicalDevice, devCi, null, pDev);
+            }
+            checkVk(devRes, "vkCreateDevice");
             this.device = new VkDevice(pDev.get(0), physicalDevice, devCi);
 
             PointerBuffer pQ = stack.mallocPointer(1);
             VK10.vkGetDeviceQueue(device, presentQueueFamily, 0, pQ);
             this.presentQueue = new VkQueue(pQ.get(0), device);
             this.computeQueue = this.presentQueue;
+            if (twoQueues) {
+                VK10.vkGetDeviceQueue(device, presentQueueFamily, 1, pQ);
+                this.glSyncWatcherQueue = new VkQueue(pQ.get(0), device);
+            } else {
+                this.glSyncWatcherQueue = this.presentQueue;
+            }
 
-            log.info("[AsyncWarp][VK] Initialized '{}' | queueFamily={} | presentWait={} | timestamps={} (period={}ns)",
-                    deviceName, presentQueueFamily, presentWaitEnabled, timestampsSupported, timestampPeriodNs);
+            log.info("[AsyncWarp][VK] Initialized '{}' | warpFamily={} (asyncCompute={}) | separateWatcherQueue={} | globalPriority={} | presentWait={} | timestamps={} (period={}ns)",
+                    deviceName, presentQueueFamily, usingAsyncComputeQueue, separateWatcherQueue,
+                    activeGlobalPriorityName, presentWaitEnabled, timestampsSupported, timestampPeriodNs);
         }
     }
 
@@ -603,27 +677,82 @@ public final class VulkanWarpRenderer {
         }
     }
 
-    private void findQueueFamilies(MemoryStack stack) {
+    private boolean supportsGlobalPriorityHigh(MemoryStack stack, int targetFamily) {
+        IntBuffer cnt = stack.mallocInt(1);
+        VK11.vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, cnt, null);
+        int count = cnt.get(0);
+        if (targetFamily < 0 || targetFamily >= count) return false;
+        VkQueueFamilyGlobalPriorityPropertiesKHR gpProps = VkQueueFamilyGlobalPriorityPropertiesKHR.calloc(stack)
+                .sType(KHRGlobalPriority.VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
+        VkQueueFamilyProperties2.Buffer props2 = VkQueueFamilyProperties2.calloc(count, stack);
+        for (int i = 0; i < count; i++) {
+            props2.get(i).sType(VK11.VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2);
+        }
+        props2.get(targetFamily).pNext(gpProps.address());
+        VK11.vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, cnt, props2);
+        int pCount = gpProps.priorityCount();
+        for (int i = 0; i < pCount; i++) {
+            if (gpProps.priorities(i) == EXTGlobalPriority.VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int findQueueFamilies(MemoryStack stack) {
         IntBuffer countBuf = stack.mallocInt(1);
         VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, countBuf, null);
         int count = countBuf.get(0);
         VkQueueFamilyProperties.Buffer props = VkQueueFamilyProperties.malloc(count, stack);
         VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, countBuf, props);
 
+        boolean copyCompatible = (swapchainFormat == VK10.VK_FORMAT_B8G8R8A8_UNORM
+                || swapchainFormat == VK10.VK_FORMAT_R8G8B8A8_UNORM);
+        int graphicsFamily = -1;
+        int graphicsQueueCount = 0;
+        boolean graphicsTimestamps = false;
+
+        int asyncFamily = -1;
+        int asyncQueueCount = 0;
+        boolean asyncTimestamps = false;
+
         IntBuffer supported = stack.mallocInt(1);
         for (int i = 0; i < count; i++) {
             int flags = props.get(i).queueFlags();
             boolean g = (flags & VK10.VK_QUEUE_GRAPHICS_BIT) != 0;
             boolean c = (flags & VK10.VK_QUEUE_COMPUTE_BIT) != 0;
+            boolean t = (flags & VK10.VK_QUEUE_TRANSFER_BIT) != 0;
+            boolean hasTs = props.get(i).timestampValidBits() > 0 && timestampPeriodNs > 0.0f;
             checkVk(KHRSurface.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, supported),
                     "vkGetPhysicalDeviceSurfaceSupportKHR");
-            if (g && c && supported.get(0) == VK10.VK_TRUE) {
-                presentQueueFamily = i;
-                timestampsSupported = props.get(i).timestampValidBits() > 0 && timestampPeriodNs > 0.0f;
-                return;
+            if (supported.get(0) != VK10.VK_TRUE) {
+                continue;
+            }
+            if (g && c && graphicsFamily < 0) {
+                graphicsFamily = i;
+                graphicsQueueCount = props.get(i).queueCount();
+                graphicsTimestamps = hasTs;
+            } else if (!g && c && t && copyCompatible) {
+                if (asyncFamily < 0 || (hasTs && !asyncTimestamps)) {
+                    asyncFamily = i;
+                    asyncQueueCount = props.get(i).queueCount();
+                    asyncTimestamps = hasTs;
+                }
             }
         }
-        throw new IllegalStateException("No Vulkan queue family supports graphics + compute + Win32 present");
+        if (asyncFamily >= 0) {
+            this.presentQueueFamily = asyncFamily;
+            this.usingAsyncComputeQueue = true;
+            this.timestampsSupported = asyncTimestamps;
+            return asyncQueueCount;
+        }
+        if (graphicsFamily >= 0) {
+            this.presentQueueFamily = graphicsFamily;
+            this.usingAsyncComputeQueue = false;
+            this.timestampsSupported = graphicsTimestamps;
+            return graphicsQueueCount;
+        }
+        throw new IllegalStateException("No Vulkan queue family supports compute + Win32 present");
     }
 
     private void chooseSurfaceFormat(MemoryStack stack) {
@@ -1014,7 +1143,13 @@ public final class VulkanWarpRenderer {
             scCi.imageExtent().set(w, h);
 
             LongBuffer pSc = stack.mallocLong(1);
-            checkVk(KHRSwapchain.vkCreateSwapchainKHR(device, scCi, null, pSc), "vkCreateSwapchainKHR");
+            int scRes = KHRSwapchain.vkCreateSwapchainKHR(device, scCi, null, pSc);
+            if (scRes != VK10.VK_SUCCESS) {
+                log.warn("[AsyncWarp][VK] vkCreateSwapchainKHR transient failure (VkResult={}) at {}x{}; will retry.",
+                        scRes, w, h);
+                destroySwapchainAndWorkImages();
+                return false;
+            }
             this.swapchain = pSc.get(0);
             this.swapchainWidth = w;
             this.swapchainHeight = h;
@@ -1195,6 +1330,9 @@ public final class VulkanWarpRenderer {
         Matrix4f histToCur = new Matrix4f();
         Matrix4f curToHist = new Matrix4f();
         Matrix4f identityMat = new Matrix4f().identity();
+        Matrix4f liveBobMat = new Matrix4f().identity();
+        Matrix4f liveBaseProj = new Matrix4f().identity();
+        Matrix4f liveInvBaseProj = new Matrix4f().identity();
 
         float[] yawPitchDelta = new float[2];
         double[] liveCamPos = new double[3];
@@ -1242,8 +1380,21 @@ public final class VulkanWarpRenderer {
                 nextCustomPacingNanos = System.nanoTime();
             }
 
-            // 1. Frame pacing BEFORE late-latch input & pose sampling
-            long tPace0 = System.nanoTime();
+            // 1. Pre-poll completed GL slots BEFORE pacing/acquiring so we never acquire with no ready frame
+            boolean hasReady;
+            mailbox.lockConsumerRead();
+            try {
+                mailbox.pollAndPromoteCompletedSlotsLocked(device, glSyncWatcherQueue, !presentingLive);
+                hasReady = mailbox.hasReadySlot();
+            } finally {
+                mailbox.unlockConsumerRead();
+            }
+            if (!hasReady) {
+                sleepMillis(1);
+                continue;
+            }
+
+            // 2. Frame pacing BEFORE late-latch input & pose sampling
             paceBeforeWarp(cfg, nextCustomPacingNanos);
             int effectiveTargetFps = resolveEffectivePacingFps(cfg);
             if (effectiveTargetFps > 0) {
@@ -1252,7 +1403,8 @@ public final class VulkanWarpRenderer {
                 nextCustomPacingNanos = Math.max(tNow, nextCustomPacingNanos + periodNs);
             }
 
-            // 2. Acquire swapchain image
+            // 3. Acquire swapchain image (only after confirming at least one completed world slot exists!)
+            long tAcq0 = System.nanoTime();
             int imgIdx;
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 IntBuffer pImgIdx = stack.mallocInt(1);
@@ -1269,12 +1421,15 @@ public final class VulkanWarpRenderer {
                 }
                 imgIdx = pImgIdx.get(0);
             }
-            double paceAndAcquireMs = (System.nanoTime() - tPace0) / 1_000_000.0;
+            double acquireMs = (System.nanoTime() - tAcq0) / 1_000_000.0;
 
-            // 3. Pin mailbox latest + history slots and execute reprojection
+            // 4. Pin mailbox latest COMPLETED + history slots and execute zero-GL-wait reprojection
             mailbox.lockConsumerRead();
             boolean submitted = false;
+            boolean acquiredSwapchainImg = true;
             try {
+                // Re-poll once immediately after waking so any frame finishing during sleep takes effect with 0 lag
+                mailbox.pollAndPromoteCompletedSlotsLocked(device, glSyncWatcherQueue, false);
                 FrameMailbox.SlotSet set = mailbox.getActiveSetLocked();
                 if (!mailbox.acquireLatestAndHistoryLocked(set, slotPair)) {
                     continue;
@@ -1283,12 +1438,14 @@ public final class VulkanWarpRenderer {
                 SharedFrameSlot histSlot = slotPair[1];
                 FramePose pose = curSlot.pose;
 
-                // 4. Late-latch freshest Raw Input rotation + intra-tick 6DoF camera position
+                // 5. Late-latch freshest Raw Input rotation + intra-tick 6DoF camera position
                 long lateLatchNs = System.nanoTime();
                 long rawEventNs = rawInput.getLastRawEventNanos();
                 AsyncWarpConfig.ReprojectionMode mode = cfg.getReprojectionMode();
-                boolean phase2AutoTest = (Boolean.getBoolean("asyncwarp.phase2WorldTest")
-                        || Boolean.getBoolean("asyncwarp.phase3IrisTest")) && pose.hasSeparateOverlay;
+                boolean phase3IrisTest = Boolean.getBoolean("asyncwarp.phase3IrisTest");
+                boolean phase4Atm10Test = Boolean.getBoolean("asyncwarp.phase4Atm10Test");
+                boolean phase2AutoTest = (Boolean.getBoolean("asyncwarp.phase2WorldTest") || phase3IrisTest || phase4Atm10Test)
+                        && pose.hasSeparateOverlay;
                 boolean allowWarp = (pose.warpEligible || phase2AutoTest)
                         && pose.hasSeparateOverlay
                         && mode != AsyncWarpConfig.ReprojectionMode.OFF_PASSTHROUGH
@@ -1302,6 +1459,13 @@ public final class VulkanWarpRenderer {
                     rawInput.computeAngleDeltaDeg(pendingDx, pendingDy, yawPitchDelta);
                     dYaw = yawPitchDelta[0];
                     dPitch = yawPitchDelta[1];
+                } else if (phase3IrisTest) {
+                    // Synthetic +10 deg yaw right + -4 deg pitch down to test right/bottom overscan margins where hand leaks!
+                    dYaw = 10.0f;
+                    dPitch = -4.0f;
+                } else if (phase4Atm10Test) {
+                    dYaw = 8.0f;
+                    dPitch = -3.0f;
                 } else if (phase2AutoTest) {
                     // Synthetic +6 deg yaw + 0.35 block right strafe to verify 6DoF + Overscan + Hole Fill + HUD
                     dYaw = 6.0f;
@@ -1314,6 +1478,9 @@ public final class VulkanWarpRenderer {
                 double curPosY = pose.posY;
                 double curPosZ = pose.posZ;
                 float posDeltaLen = 0.0f;
+                long sampleDisplayNs = lastCycleUsedVBlank ? lastCycleTargetVBlankNs : lateLatchNs;
+                CameraTrajectoryTracker.Snapshot snap = trajectory.getLatest();
+                boolean bobChanged = false;
                 if (phase2AutoTest && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
                     // Strafe 0.35 blocks to the camera's right in world space
                     Vector3f rightWorld = new Vector3f(0.35f, 0.0f, 0.0f).rotate(pose.cameraRotation);
@@ -1322,9 +1489,8 @@ public final class VulkanWarpRenderer {
                     curPosZ = pose.posZ + rightWorld.z;
                     posDeltaLen = 0.35f;
                 } else if (allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
-                    CameraTrajectoryTracker.Snapshot snap = trajectory.getLatest();
                     if (snap.valid && !snap.frozen && snap.continuityEpoch == pose.continuityEpoch) {
-                        snap.samplePosition(System.nanoTime(), liveCamPos);
+                        snap.samplePosition(sampleDisplayNs, liveCamPos);
                         double dx = liveCamPos[0] - pose.posX;
                         double dy = liveCamPos[1] - pose.posY;
                         double dz = liveCamPos[2] - pose.posZ;
@@ -1345,15 +1511,49 @@ public final class VulkanWarpRenderer {
                 }
                 lastPosDeltaLen = posDeltaLen;
 
+                // Evaluate smooth 165Hz view-bobbing & dynamic FOV-effect projection matching exact hardware VBlank instant
+                boolean canSampleLive = allowWarp && !phase2AutoTest
+                        && snap.valid && !snap.frozen && snap.continuityEpoch == pose.continuityEpoch;
+                boolean fovChanged = false;
+                if (canSampleLive && pose.hasFactorizableBob) {
+                    snap.sampleBobViewMatrix(sampleDisplayNs, liveBobMat);
+                    bobChanged = maxAbsMatDiff(liveBobMat, pose.capturedBobMat) > 1e-5f;
+                    liveBaseProj.set(pose.baseProjNoBob).mul(liveBobMat);
+                } else {
+                    bobChanged = false;
+                    liveBaseProj.set(pose.baseProjWithBob);
+                }
+                if (canSampleLive && pose.hasFactorizableFov && snap.hasFov) {
+                    float liveFovMod = snap.sampleFovModifier(sampleDisplayNs);
+                    double fovLiveDeg = Math.max(5.0, Math.min(170.0, pose.capturedFovDeg * (liveFovMod / pose.capturedFovMod)));
+                    float fovScale = (float) (Math.tan(Math.toRadians(pose.capturedFovDeg * 0.5))
+                            / Math.tan(Math.toRadians(fovLiveDeg * 0.5)));
+                    if (Float.isFinite(fovScale) && fovScale > 0.25f && fovScale < 4.0f && Math.abs(fovScale - 1.0f) > 1e-4f) {
+                        fovChanged = true;
+                        liveBaseProj.scaleLocal(fovScale, fovScale, 1.0f);
+                    }
+                }
+                if (bobChanged || fovChanged) {
+                    liveInvBaseProj.set(liveBaseProj).invert();
+                } else {
+                    liveInvBaseProj.set(pose.invBaseProjWithBob);
+                }
+
                 boolean rotating = allowWarp && (Math.abs(dYaw) > 1e-4f || Math.abs(dPitch) > 1e-4f);
+                boolean bobWarping = allowWarp && bobChanged;
+                boolean fovWarping = allowWarp && fovChanged;
                 boolean translating = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
                         && curSlot.hasDepth && posDeltaLen > 1e-4f;
                 boolean extremeFlick = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
                         && curSlot.hasDepth && (Math.abs(dYaw) > 6.5f || Math.abs(dPitch) > 6.5f);
+                // Cover BOTH DOF_6 and DOF_3 under Iris shaders so masked hand pixels never leak into 3DoF warp!
                 boolean irisMaskedHandWarp = allowWarp && pose.hasMaskedHandInWorld
-                        && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
-                        && curSlot.hasDepth && (rotating || translating);
-                boolean runFull6DoF = translating || extremeFlick || irisMaskedHandWarp;
+                        && curSlot.hasDepth && (rotating || translating || bobWarping || fovWarping);
+                boolean runFull6DoF = translating || extremeFlick
+                        || (bobWarping && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth);
+                boolean runResolvePath = runFull6DoF || irisMaskedHandWarp;
+                boolean runSplat = runFull6DoF;
+                boolean swizzleBgra = usingAsyncComputeQueue && (swapchainFormat == VK10.VK_FORMAT_B8G8R8A8_UNORM);
 
                 if (rotating || translating) {
                     float curYaw = pose.yawDeg + dYaw;
@@ -1369,7 +1569,7 @@ public final class VulkanWarpRenderer {
                     curToSrc.identity();
                 }
 
-                boolean useHistory = runFull6DoF && cfg.isHistoryBackfill() && histSlot != null && histSlot.hasDepth;
+                boolean useHistory = runResolvePath && cfg.isHistoryBackfill() && histSlot != null && histSlot.hasDepth;
                 if (useHistory) {
                     FramePose hPose = histSlot.pose;
                     buildRigidTransform(hPose.cameraRotation, hPose.posX, hPose.posY, hPose.posZ,
@@ -1381,35 +1581,24 @@ public final class VulkanWarpRenderer {
                     curToHist.identity();
                 }
 
-                // Write 704-byte persistently mapped WarpUniforms UBO
+                // Write 704-byte persistently mapped WarpUniforms UBO (histDims.z=use6DoF, histDims.w=swizzleBgra)
                 writeUbo(uboFloats, pose, histSlot != null ? histSlot.pose : null,
+                        liveBaseProj, liveInvBaseProj,
                         srcToCur, curToSrc, histToCur, curToHist, identityMat,
-                        rotating || translating, useHistory, cfg.isPushPullHoleFill());
-
-                // Collect ALL pending GL->VK semaphores so none stay signaled
-                long[] waitSems = new long[1 + FrameMailbox.SLOT_COUNT];
-                int[] waitStages = new int[1 + FrameMailbox.SLOT_COUNT];
-                int waitCount = 0;
-                waitSems[waitCount] = imageAvailableSem;
-                waitStages[waitCount] = VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
-                waitCount++;
-                for (SharedFrameSlot s : set.slots) {
-                    if (s.glDoneSemPending.compareAndSet(true, false)) {
-                        waitSems[waitCount] = s.vkGlDoneSem;
-                        waitStages[waitCount] = VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-                        waitCount++;
-                    }
-                }
-                mailbox.clearPendingFlag();
+                        rotating || translating || bobWarping || fovWarping, useHistory, cfg.isPushPullHoleFill(),
+                        runSplat, swizzleBgra);
 
                 byte ganttPathTag;
                 if (!pose.hasSeparateOverlay) {
                     lastActivePathName = "MENU-1:1";
                     ganttPathTag = LatencyTelemetry.PATH_OFF_OR_MENU;
-                } else if (runFull6DoF) {
+                } else if (runSplat) {
                     lastActivePathName = useHistory ? "6DoF+HIST" : "6DoF";
                     ganttPathTag = LatencyTelemetry.PATH_6DOF;
-                } else if (rotating) {
+                } else if (irisMaskedHandWarp) {
+                    lastActivePathName = useHistory ? "3DoF+MASK+H" : "3DoF+MASK";
+                    ganttPathTag = LatencyTelemetry.PATH_3DOF;
+                } else if (rotating || bobWarping || fovWarping) {
                     lastActivePathName = "3DoF-FAST";
                     ganttPathTag = LatencyTelemetry.PATH_3DOF;
                 } else {
@@ -1418,15 +1607,34 @@ public final class VulkanWarpRenderer {
                 }
 
                 long tGpu0 = System.nanoTime();
-                recordAndSubmitFrame(curSlot, useHistory ? histSlot : null, imgIdx,
-                        runFull6DoF, cfg.isPushPullHoleFill(),
-                        waitSems, waitStages, waitCount);
-                submitted = true;
+                long presentDoneNs;
+                // Only hold warpSubmitBusy during command recording + vkQueueSubmit (~0.2ms),
+                // NOT across vkQueuePresentKHR / vkWaitForFences (which can be 1.5-5.8ms under cross-GPU/OBS).
+                warpSubmitBusy = true;
+                try {
+                    recordAndSubmitFrame(curSlot, useHistory ? histSlot : null, imgIdx,
+                            runResolvePath, runSplat, swizzleBgra, cfg.isPushPullHoleFill());
+                    submitted = true;
+                } finally {
+                    warpSubmitBusy = false;
+                }
 
                 presentSwapchainImage(imgIdx);
 
                 checkVk(VK10.vkWaitForFences(device, inFlightFence, true, 1_000_000_000L), "vkWaitForFences");
-                long presentDoneNs = System.nanoTime();
+                presentDoneNs = System.nanoTime();
+                mailbox.markPresented(curSlot);
+
+                double totalWorkMs = Math.max(0.2, Math.min(5.0, (presentDoneNs - tAcq0) / 1_000_000.0));
+                if (totalWorkMs > wallWorkEnvelopeMs) {
+                    wallWorkEnvelopeMs = wallWorkEnvelopeMs * 0.40 + totalWorkMs * 0.60;
+                } else {
+                    wallWorkEnvelopeMs = wallWorkEnvelopeMs * 0.992 + totalWorkMs * 0.008;
+                }
+                if (lastCycleUsedVBlank && presentDoneNs > lastCycleTargetVBlankNs) {
+                    missedVBlanks++;
+                }
+
                 double wallWaitMs = (presentDoneNs - tGpu0) / 1_000_000.0;
                 lastComputeMs = wallWaitMs;
                 ewmaComputeMs = ewmaComputeMs == 0.0 ? wallWaitMs : (ewmaComputeMs * 0.9 + wallWaitMs * 0.1);
@@ -1451,13 +1659,17 @@ public final class VulkanWarpRenderer {
                     }
                 }
 
+                double scanoutAndFenceWaitMs = lastCycleUsedVBlank
+                        ? Math.max(0.0, (lastCycleTargetVBlankNs - presentDoneNs) / 1_000_000.0)
+                        : (acquireMs + Math.max(0.0, wallWaitMs - measuredGpuMs));
+
                 LatencyTelemetry.get().recordVulkanWarpFrame(
                         tGpu0,
                         presentDoneNs,
                         lateLatchNs,
                         rawEventNs,
                         pose.renderStartNanos,
-                        paceAndAcquireMs,
+                        scanoutAndFenceWaitMs,
                         measuredGpuMs,
                         wallWaitMs,
                         allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6,
@@ -1467,10 +1679,10 @@ public final class VulkanWarpRenderer {
 
                 presentingLive = true;
                 totalWarpedFrames++;
-                if (runFull6DoF) {
+                if (runResolvePath) {
                     phase2Test6DoFFrames++;
                     if (debugDumpRequested.compareAndSet(true, false)) {
-                        dumpFinalOutImagePng();
+                        dumpFinalOutImagePng(swizzleBgra);
                     }
                 }
                 fpsWindowFrames++;
@@ -1487,7 +1699,7 @@ public final class VulkanWarpRenderer {
                     fpsWindowStart = nowEnd;
                 }
             } finally {
-                if (!submitted) {
+                if (acquiredSwapchainImg && !submitted) {
                     markSwapchainDirty();
                 }
                 mailbox.unlockConsumerRead();
@@ -1516,6 +1728,8 @@ public final class VulkanWarpRenderer {
             FloatBuffer buf,
             FramePose pose,
             FramePose histPose,
+            Matrix4f liveBaseProj,
+            Matrix4f liveInvBaseProj,
             Matrix4f srcToCur,
             Matrix4f curToSrc,
             Matrix4f histToCur,
@@ -1523,12 +1737,14 @@ public final class VulkanWarpRenderer {
             Matrix4f identityMat,
             boolean doWarp,
             boolean hasHistory,
-            boolean usePushPull
+            boolean usePushPull,
+            boolean use6DoF,
+            boolean swizzleBgra
     ) {
         pose.worldProjWithBob.get(0, buf);
         pose.invWorldProjWithBob.get(16, buf);
-        pose.baseProjWithBob.get(32, buf);
-        pose.invBaseProjWithBob.get(48, buf);
+        liveBaseProj.get(32, buf);
+        liveInvBaseProj.get(48, buf);
 
         if (histPose != null && hasHistory) {
             histPose.worldProjWithBob.get(64, buf);
@@ -1561,30 +1777,29 @@ public final class VulkanWarpRenderer {
         buf.put(170, hasHistory ? 1.0f : 0.0f);
         buf.put(171, usePushPull ? 1.0f : 0.0f);
 
-        // histDims: histWorldW, histWorldH, splatOutW, splatOutH
+        // histDims: histWorldW, histWorldH, use6DoF, swizzleBgra
         buf.put(172, (float) (histPose != null ? histPose.worldWidth : pose.worldWidth));
         buf.put(173, (float) (histPose != null ? histPose.worldHeight : pose.worldHeight));
-        buf.put(174, (float) swapchainWidth);
-        buf.put(175, (float) swapchainHeight);
+        buf.put(174, use6DoF ? 1.0f : 0.0f);
+        buf.put(175, swizzleBgra ? 1.0f : 0.0f);
     }
 
     // =========================================================================
-    // Command Recording: Fast Path vs Full 6DoF + 3-Layer Hole Fill
+    // Command Recording: Fast Path vs Resolve Path (6DoF / 3DoF+Mask) + Hole Fill
     // =========================================================================
 
     private void recordAndSubmitFrame(
             SharedFrameSlot curSlot,
             SharedFrameSlot histSlot,
             int swapchainImgIdx,
-            boolean runFull6DoF,
-            boolean usePushPull,
-            long[] waitSems,
-            int[] waitStages,
-            int waitCount
+            boolean runResolvePath,
+            boolean runSplat,
+            boolean swizzleBgra,
+            boolean usePushPull
     ) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // Update only the per-frame mailbox texture bindings
-            if (!runFull6DoF) {
+            if (!runResolvePath) {
                 long worldView = curSlot.pose.hasSeparateOverlay ? curSlot.vkWorldColorView : curSlot.vkOverlayColorView;
                 writeCombinedSampler(stack, fastDs, 1, linearSampler, worldView,
                         VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1592,11 +1807,13 @@ public final class VulkanWarpRenderer {
                         VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             } else {
                 SharedFrameSlot safeHist = (histSlot != null) ? histSlot : curSlot;
-                writeCombinedSampler(stack, splatCurDs, 1, nearestSampler, curSlot.vkWorldDepthView,
-                        VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                if (histSlot != null) {
-                    writeCombinedSampler(stack, splatHistDs, 1, nearestSampler, histSlot.vkWorldDepthView,
+                if (runSplat) {
+                    writeCombinedSampler(stack, splatCurDs, 1, nearestSampler, curSlot.vkWorldDepthView,
                             VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    if (histSlot != null) {
+                        writeCombinedSampler(stack, splatHistDs, 1, nearestSampler, histSlot.vkWorldDepthView,
+                                VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    }
                 }
                 writeCombinedSampler(stack, resolveDs, 1, linearSampler, curSlot.vkWorldColorView,
                         VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1623,13 +1840,13 @@ public final class VulkanWarpRenderer {
                 VK10.vkCmdWriteTimestamp(computeCmdBuf, VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestampQueryPool, 0);
             }
 
-            if (!runFull6DoF) {
+            if (!runResolvePath) {
                 recordFastPath(stack);
             } else {
-                recordFull6DoFPath(stack, curSlot, histSlot, usePushPull);
+                recordFull6DoFPath(stack, curSlot, histSlot, runSplat, swizzleBgra, usePushPull);
             }
 
-            // Blit finalOutImg (RGBA8) -> swapchain image (BGRA8 / RGBA8)
+            // Copy (Async Compute) or Blit (Graphics) finalOutImg -> swapchain image
             cmdImageBarrier(stack, computeCmdBuf, finalOutImg.image,
                     VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_TRANSFER_READ_BIT,
                     VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1639,19 +1856,34 @@ public final class VulkanWarpRenderer {
                     VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-            VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
-            blit.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-            blit.get(0).srcOffsets(0).set(0, 0, 0);
-            blit.get(0).srcOffsets(1).set(swapchainWidth, swapchainHeight, 1);
-            blit.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
-            blit.get(0).dstOffsets(0).set(0, 0, 0);
-            blit.get(0).dstOffsets(1).set(swapchainWidth, swapchainHeight, 1);
-            VK10.vkCmdBlitImage(
-                    computeCmdBuf,
-                    finalOutImg.image, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    swapchainImages[swapchainImgIdx], VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    blit, VK10.VK_FILTER_NEAREST
-            );
+            if (usingAsyncComputeQueue) {
+                VkImageCopy.Buffer copy = VkImageCopy.calloc(1, stack);
+                copy.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                copy.get(0).srcOffset().set(0, 0, 0);
+                copy.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                copy.get(0).dstOffset().set(0, 0, 0);
+                copy.get(0).extent().set(swapchainWidth, swapchainHeight, 1);
+                VK10.vkCmdCopyImage(
+                        computeCmdBuf,
+                        finalOutImg.image, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        swapchainImages[swapchainImgIdx], VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        copy
+                );
+            } else {
+                VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
+                blit.get(0).srcSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                blit.get(0).srcOffsets(0).set(0, 0, 0);
+                blit.get(0).srcOffsets(1).set(swapchainWidth, swapchainHeight, 1);
+                blit.get(0).dstSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
+                blit.get(0).dstOffsets(0).set(0, 0, 0);
+                blit.get(0).dstOffsets(1).set(swapchainWidth, swapchainHeight, 1);
+                VK10.vkCmdBlitImage(
+                        computeCmdBuf,
+                        finalOutImg.image, VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        swapchainImages[swapchainImgIdx], VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        blit, VK10.VK_FILTER_NEAREST
+                );
+            }
 
             cmdImageBarrier(stack, computeCmdBuf, swapchainImages[swapchainImgIdx],
                     VK10.VK_ACCESS_TRANSFER_WRITE_BIT, 0,
@@ -1664,20 +1896,12 @@ public final class VulkanWarpRenderer {
 
             checkVk(VK10.vkEndCommandBuffer(computeCmdBuf), "vkEndCommandBuffer");
 
-            LongBuffer pWaitSems = stack.mallocLong(waitCount);
-            IntBuffer pWaitStages = stack.mallocInt(waitCount);
-            for (int i = 0; i < waitCount; i++) {
-                pWaitSems.put(waitSems[i]);
-                pWaitStages.put(waitStages[i]);
-            }
-            pWaitSems.flip();
-            pWaitStages.flip();
-
+            // ZERO OpenGL semaphore wait on warpQueue! Only wait on swapchain imageAvailableSem.
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                    .waitSemaphoreCount(waitCount)
-                    .pWaitSemaphores(pWaitSems)
-                    .pWaitDstStageMask(pWaitStages)
+                    .waitSemaphoreCount(1)
+                    .pWaitSemaphores(stack.longs(imageAvailableSem))
+                    .pWaitDstStageMask(stack.ints(VK10.VK_PIPELINE_STAGE_TRANSFER_BIT))
                     .pCommandBuffers(stack.pointers(computeCmdBuf))
                     .pSignalSemaphores(stack.longs(renderFinishedSem));
 
@@ -1697,69 +1921,89 @@ public final class VulkanWarpRenderer {
         VK10.vkCmdDispatch(computeCmdBuf, divCeil(swapchainWidth, 16), divCeil(swapchainHeight, 16), 1);
     }
 
-    private void recordFull6DoFPath(MemoryStack stack, SharedFrameSlot curSlot, SharedFrameSlot histSlot, boolean usePushPull) {
+    private void recordFull6DoFPath(
+            MemoryStack stack,
+            SharedFrameSlot curSlot,
+            SharedFrameSlot histSlot,
+            boolean runSplat,
+            boolean swizzleBgra,
+            boolean usePushPull
+    ) {
         IntBuffer push4 = stack.mallocInt(4);
-        VkClearColorValue clearMaxUint = VkClearColorValue.calloc(stack);
-        clearMaxUint.uint32(0, 0xFFFFFFFF);
-        VkImageSubresourceRange colorRange = VkImageSubresourceRange.calloc(stack)
-                .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
-                .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
+        if (runSplat) {
+            VkClearColorValue clearMaxUint = VkClearColorValue.calloc(stack);
+            clearMaxUint.uint32(0, 0xFFFFFFFF);
+            VkImageSubresourceRange colorRange = VkImageSubresourceRange.calloc(stack)
+                    .aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+                    .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1);
 
-        // ---------------------------------------------------------------------
-        // Pass 1: Clear curDepthMin (+ histDepthMin) -> Forward Depth Splat
-        // ---------------------------------------------------------------------
-        cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
-                0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VK10.vkCmdClearColorImage(computeCmdBuf, curDepthMinImg.image, VK10.VK_IMAGE_LAYOUT_GENERAL, clearMaxUint, colorRange);
+            // -----------------------------------------------------------------
+            // Pass 1: Clear curDepthMin (+ histDepthMin) -> Forward Depth Splat
+            // -----------------------------------------------------------------
+            cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                    0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VK10.vkCmdClearColorImage(computeCmdBuf, curDepthMinImg.image, VK10.VK_IMAGE_LAYOUT_GENERAL, clearMaxUint, colorRange);
 
-        cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
-                0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VK10.vkCmdClearColorImage(computeCmdBuf, histDepthMinImg.image, VK10.VK_IMAGE_LAYOUT_GENERAL, clearMaxUint, colorRange);
+            cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                    0, VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VK10.vkCmdClearColorImage(computeCmdBuf, histDepthMinImg.image, VK10.VK_IMAGE_LAYOUT_GENERAL, clearMaxUint, colorRange);
 
-        cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
-                VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
-                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
-                VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
-                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                    VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                    VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-        VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeline);
+            VK10.vkCmdBindPipeline(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeline);
 
-        // 1a. Current world frame full-res splat
-        VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeLayout, 0,
-                stack.longs(splatCurDs), null);
-        push4.put(0, 0).put(1, curDepthMinImg.width).put(2, curDepthMinImg.height).put(3, 0);
-        VK10.vkCmdPushConstants(computeCmdBuf, splatPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
-        VK10.vkCmdDispatch(computeCmdBuf, divCeil(curSlot.worldWidth, 16), divCeil(curSlot.worldHeight, 16), 1);
-
-        // 1b. History world frame half-res splat (every 2x2 source pixel)
-        if (histSlot != null) {
+            // 1a. Current world frame full-res splat
             VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeLayout, 0,
-                    stack.longs(splatHistDs), null);
-            push4.put(0, 1).put(1, histDepthMinImg.width).put(2, histDepthMinImg.height).put(3, 0);
+                    stack.longs(splatCurDs), null);
+            push4.put(0, 0).put(1, curDepthMinImg.width).put(2, curDepthMinImg.height).put(3, 0);
             VK10.vkCmdPushConstants(computeCmdBuf, splatPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
-            VK10.vkCmdDispatch(computeCmdBuf,
-                    divCeil(divCeil(histSlot.worldWidth, 2), 16),
-                    divCeil(divCeil(histSlot.worldHeight, 2), 16), 1);
+            VK10.vkCmdDispatch(computeCmdBuf, divCeil(curSlot.worldWidth, 16), divCeil(curSlot.worldHeight, 16), 1);
+
+            // 1b. History world frame half-res splat (every 2x2 source pixel)
+            if (histSlot != null) {
+                VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, splatPipeLayout, 0,
+                        stack.longs(splatHistDs), null);
+                push4.put(0, 1).put(1, histDepthMinImg.width).put(2, histDepthMinImg.height).put(3, 0);
+                VK10.vkCmdPushConstants(computeCmdBuf, splatPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+                VK10.vkCmdDispatch(computeCmdBuf,
+                        divCeil(divCeil(histSlot.worldWidth, 2), 16),
+                        divCeil(divCeil(histSlot.worldHeight, 2), 16), 1);
+            }
+
+            cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                    VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                    VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else {
+            // 3DoF Iris hand-mask resolve skips Pass 1 entirely; ensure bound images stay in GENERAL layout
+            cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
+                    0, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
+                    0, VK10.VK_ACCESS_SHADER_READ_BIT,
+                    VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
 
         // ---------------------------------------------------------------------
-        // Pass 2: Full-Res Backward 6DoF Resolve + Sky + History Backfill
+        // Pass 2: Full-Res Backward 6DoF (or 3DoF+Mask) Resolve + Sky + History
         // ---------------------------------------------------------------------
-        cmdImageBarrier(stack, computeCmdBuf, curDepthMinImg.image,
-                VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
-                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        cmdImageBarrier(stack, computeCmdBuf, histDepthMinImg.image,
-                VK10.VK_ACCESS_SHADER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT,
-                VK10.VK_IMAGE_LAYOUT_GENERAL, VK10.VK_IMAGE_LAYOUT_GENERAL,
-                VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         cmdImageBarrier(stack, computeCmdBuf, warpColorImg.image,
                 0, VK10.VK_ACCESS_SHADER_WRITE_BIT,
                 VK10.VK_IMAGE_LAYOUT_UNDEFINED, VK10.VK_IMAGE_LAYOUT_GENERAL,
@@ -1897,7 +2141,7 @@ public final class VulkanWarpRenderer {
 
         VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pushPipeLayout, 0,
                 stack.longs(finalCompositeDs), null);
-        push4.put(0, swapchainWidth).put(1, swapchainHeight).put(2, usePushPull ? 1 : 2).put(3, 0);
+        push4.put(0, swapchainWidth).put(1, swapchainHeight).put(2, usePushPull ? 1 : 2).put(3, swizzleBgra ? 1 : 0);
         VK10.vkCmdPushConstants(computeCmdBuf, pushPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
         VK10.vkCmdDispatch(computeCmdBuf, divCeil(swapchainWidth, 16), divCeil(swapchainHeight, 16), 1);
     }
@@ -1948,21 +2192,31 @@ public final class VulkanWarpRenderer {
     }
 
     private void paceBeforeWarp(AsyncWarpConfig cfg, long nextCustomTargetNanos) {
+        lastCycleUsedVBlank = false;
         int effectiveFps = resolveEffectivePacingFps(cfg);
         if (effectiveFps == AsyncWarpConfig.TARGET_FPS_1TO1_SYNC) {
-            // 1:1 world-synced low-latency mode: wait for the next newly exported world frame (<= 120ms timeout)
+            // 1:1 world-synced low-latency mode: poll & wait for the next COMPLETED world frame (<= 120ms timeout)
             long deadline = System.nanoTime() + 120_000_000L;
             while (running.get()
                     && cfg.isEnabled()
                     && cfg.getTargetWarpFps() == AsyncWarpConfig.TARGET_FPS_1TO1_SYNC
-                    && mailbox.getTotalExportedFrames() == lastSyncedExportCount
                     && System.nanoTime() < deadline) {
-                LockSupport.parkNanos(200_000L);
+                mailbox.lockConsumerRead();
+                try {
+                    mailbox.pollAndPromoteCompletedSlotsLocked(device, glSyncWatcherQueue, false);
+                } finally {
+                    mailbox.unlockConsumerRead();
+                }
+                if (mailbox.getCompletedWorldFrames() != lastSyncedCompletedCount) {
+                    break;
+                }
+                LockSupport.parkNanos(250_000L);
             }
-            lastSyncedExportCount = mailbox.getTotalExportedFrames();
+            lastSyncedCompletedCount = mailbox.getCompletedWorldFrames();
             return;
         }
         if (effectiveFps == 0) {
+            lastTargetVBlankNs = 0L;
             if (presentWaitEnabled && lastPresentId > 0L && swapchain != 0L) {
                 int wRes = KHRPresentWait.vkWaitForPresentKHR(device, swapchain, lastPresentId, 50_000_000L);
                 long vblankNow = System.nanoTime();
@@ -1987,8 +2241,77 @@ public final class VulkanWarpRenderer {
                 }
             }
         } else {
-            preciseSleepUntil(nextCustomTargetNanos);
+            // Auto monitor Hz (0) + MAILBOX: lock Just-in-Time onto real DWM hardware VBlank phase when on primary monitor
+            if (cfg.getTargetWarpFps() == AsyncWarpConfig.TARGET_FPS_AUTO_MONITOR
+                    && activePresentMode != KHRSurface.VK_PRESENT_MODE_FIFO_KHR
+                    && Win32VBlankClock.sample(monitorRefreshHz.get(), onPrimaryMonitor.get(), vblankScratch)) {
+                long vbAnchor = vblankScratch[0];
+                long vbPeriod = vblankScratch[1];
+                if (!loggedVBlankActive) {
+                    loggedVBlankActive = true;
+                    log.info("[AsyncWarp][VK] Win32VBlankClock hardware JIT pacing ACTIVE (period={} ms / {} Hz)",
+                            String.format(java.util.Locale.ROOT, "%.3f", vbPeriod / 1_000_000.0),
+                            String.format(java.util.Locale.ROOT, "%.2f", 1_000_000_000.0 / vbPeriod));
+                }
+                long nowNs = System.nanoTime();
+                long envNs = Math.round(wallWorkEnvelopeMs * 1_000_000.0);
+                long leadNs = Math.max(2_000_000L, Math.min(Math.round(vbPeriod * 0.72), envNs + 900_000L));
+                lastLeadMs = leadNs / 1_000_000.0;
+                long earliest = ceilToLattice(nowNs + leadNs, vbAnchor, vbPeriod);
+                long chosen;
+                if (lastTargetVBlankNs > 0L) {
+                    long next = snapToLattice(lastTargetVBlankNs + vbPeriod, vbAnchor, vbPeriod);
+                    long minCommit = Math.max(1_000_000L, Math.min(leadNs, envNs));
+                    chosen = (next >= nowNs + minCommit && (next - nowNs) <= vbPeriod * 2L) ? next : earliest;
+                } else {
+                    chosen = earliest;
+                }
+                long wakeNs = chosen - leadNs;
+                sleepWithWatcherPollUntil(wakeNs);
+                lastTargetVBlankNs = chosen;
+                lastCycleTargetVBlankNs = chosen;
+                lastCycleUsedVBlank = true;
+                return;
+            }
+            lastTargetVBlankNs = 0L;
+            sleepWithWatcherPollUntil(nextCustomTargetNanos);
         }
+    }
+
+    private void sleepWithWatcherPollUntil(long targetNanos) {
+        while (running.get()) {
+            long rem = targetNanos - System.nanoTime();
+            if (rem <= 0L) return;
+            if (rem > 1_500_000L) {
+                if (mailbox.getInFlightCount() > 0) {
+                    mailbox.lockConsumerRead();
+                    try {
+                        mailbox.pollAndPromoteCompletedSlotsLocked(device, glSyncWatcherQueue, false);
+                    } finally {
+                        mailbox.unlockConsumerRead();
+                    }
+                    rem = targetNanos - System.nanoTime();
+                    if (rem <= 0L) return;
+                }
+                long parkNs = Math.min(rem - 1_000_000L, 500_000L);
+                if (parkNs > 50_000L) {
+                    LockSupport.parkNanos(parkNs);
+                }
+            } else {
+                while (System.nanoTime() < targetNanos) {
+                    Thread.onSpinWait();
+                }
+                return;
+            }
+        }
+    }
+
+    private static long ceilToLattice(long t, long anchor, long period) {
+        return anchor + Math.floorDiv(t - anchor + period - 1L, period) * period;
+    }
+
+    private static long snapToLattice(long t, long anchor, long period) {
+        return anchor + Math.floorDiv(t - anchor + (period >>> 1), period) * period;
     }
 
     private static void preciseSleepUntil(long targetNanos) {
@@ -2157,7 +2480,7 @@ public final class VulkanWarpRenderer {
         log.info("[AsyncWarp][VK] Vulkan resources destroyed cleanly.");
     }
 
-    private void dumpFinalOutImagePng() {
+    private void dumpFinalOutImagePng(boolean swizzleBgra) {
         if (finalOutImg.image == 0L || swapchainWidth <= 0 || swapchainHeight <= 0) return;
         int w = swapchainWidth;
         int h = swapchainHeight;
@@ -2218,9 +2541,11 @@ public final class VulkanWarpRenderer {
                     int rowBase = y * w * 4;
                     for (int x = 0; x < w; x++) {
                         int i = rowBase + x * 4;
-                        int r = mapped.get(i) & 0xFF;
+                        int c0 = mapped.get(i) & 0xFF;
                         int g = mapped.get(i + 1) & 0xFF;
-                        int b = mapped.get(i + 2) & 0xFF;
+                        int c2 = mapped.get(i + 2) & 0xFF;
+                        int r = swizzleBgra ? c2 : c0;
+                        int b = swizzleBgra ? c0 : c2;
                         bi.setRGB(x, y, (0xFF << 24) | (r << 16) | (g << 8) | b);
                     }
                 }
@@ -2235,6 +2560,27 @@ public final class VulkanWarpRenderer {
             if (buf != 0L) VK10.vkDestroyBuffer(device, buf, null);
             if (mem != 0L) VK10.vkFreeMemory(device, mem, null);
         }
+    }
+
+    private static float maxAbsMatDiff(Matrix4f a, Matrix4f b) {
+        float d = 0.0f;
+        d = Math.max(d, Math.abs(a.m00() - b.m00()));
+        d = Math.max(d, Math.abs(a.m01() - b.m01()));
+        d = Math.max(d, Math.abs(a.m02() - b.m02()));
+        d = Math.max(d, Math.abs(a.m03() - b.m03()));
+        d = Math.max(d, Math.abs(a.m10() - b.m10()));
+        d = Math.max(d, Math.abs(a.m11() - b.m11()));
+        d = Math.max(d, Math.abs(a.m12() - b.m12()));
+        d = Math.max(d, Math.abs(a.m13() - b.m13()));
+        d = Math.max(d, Math.abs(a.m20() - b.m20()));
+        d = Math.max(d, Math.abs(a.m21() - b.m21()));
+        d = Math.max(d, Math.abs(a.m22() - b.m22()));
+        d = Math.max(d, Math.abs(a.m23() - b.m23()));
+        d = Math.max(d, Math.abs(a.m30() - b.m30()));
+        d = Math.max(d, Math.abs(a.m31() - b.m31()));
+        d = Math.max(d, Math.abs(a.m32() - b.m32()));
+        d = Math.max(d, Math.abs(a.m33() - b.m33()));
+        return d;
     }
 
     private static int divCeil(int a, int b) {

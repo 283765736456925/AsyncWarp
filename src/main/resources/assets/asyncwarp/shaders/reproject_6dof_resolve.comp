@@ -1,5 +1,5 @@
 #version 450
-// AsyncWarp Phase 2 - 6DoF Pass 2: Exact Backward Reprojection + Sky Separation + Layer 2 History 3D Backfill
+// AsyncWarp Phase 3 - Resolve Pass: Exact Backward 6DoF + 3DoF Iris Hand-Hole Aware + Depth-Aware 2x2 Sampling + Sky Separation + Layer 2 History
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -17,7 +17,7 @@ layout(set = 0, binding = 0, std140) uniform WarpUniforms {
     vec4 dims;      // x=outW, y=outH, z=worldW, w=worldH
     vec4 params;    // x=padX, y=padY, z=nearPlane, w=farPlane
     vec4 flags;     // x=hasSeparateOverlay, y=doWarp, z=hasHistory, w=usePushPull
-    vec4 histDims;  // x=histWorldW, y=histWorldH, z=splatOutW, w=splatOutH
+    vec4 histDims;  // x=histWorldW, y=histWorldH, z=use6DoF (1=6DoF splat+resolve, 0=3DoF hole-aware), w=swizzleBgra
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D uCurWorldColor;
@@ -33,6 +33,25 @@ float linearDepthFromSample(vec2 uvGl, float d, mat4 invProj) {
     vec4 clip = vec4(uvGl * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
     vec4 viewH = invProj * clip;
     return -(viewH.z / viewH.w);
+}
+
+void computeFootprint2x2(sampler2D tex, vec2 uv, out ivec2 c0, out ivec2 c1, out ivec2 c2, out ivec2 c3) {
+    ivec2 sz = textureSize(tex, 0);
+    vec2 fc = uv * vec2(sz) - 0.5;
+    c0 = clamp(ivec2(floor(fc)), ivec2(0), sz - ivec2(1));
+    c1 = min(c0 + ivec2(1, 0), sz - ivec2(1));
+    c2 = min(c0 + ivec2(0, 1), sz - ivec2(1));
+    c3 = min(c0 + ivec2(1, 1), sz - ivec2(1));
+}
+
+bool isHandSentinelFootprint(sampler2D depthTex, vec2 uv) {
+    ivec2 c0, c1, c2, c3;
+    computeFootprint2x2(depthTex, uv, c0, c1, c2, c3);
+    float d0 = texelFetch(depthTex, c0, 0).r;
+    float d1 = texelFetch(depthTex, c1, 0).r;
+    float d2 = texelFetch(depthTex, c2, 0).r;
+    float d3 = texelFetch(depthTex, c3, 0).r;
+    return min(min(d0, d1), min(d2, d3)) <= 1e-5;
 }
 
 bool tryBackwardSample(
@@ -62,16 +81,65 @@ bool tryBackwardSample(
     if (uvSrc.x < 0.0 || uvSrc.x > 1.0 || uvSrc.y < 0.0 || uvSrc.y > 1.0) {
         return false;
     }
-    float dSrc = texture(frameDepth, uvSrc).r;
-    if (dSrc >= 0.99999 || dSrc <= 1e-5) {
+
+    ivec2 c0, c1, c2, c3;
+    computeFootprint2x2(frameDepth, uvSrc, c0, c1, c2, c3);
+    float d0 = texelFetch(frameDepth, c0, 0).r;
+    float d1 = texelFetch(frameDepth, c1, 0).r;
+    float d2 = texelFetch(frameDepth, c2, 0).r;
+    float d3 = texelFetch(frameDepth, c3, 0).r;
+
+    // Immediately reject any 2x2 bilinear footprint touching a masked hand sentinel (zero color bleed!)
+    float dMin = min(min(d0, d1), min(d2, d3));
+    if (dMin <= 1e-5) {
         return false;
     }
+
     float zExpected = -pSrc.z;
-    float zActual = linearDepthFromSample(uvSrc, dSrc, invFrameProj);
-    if (abs(zActual - zExpected) > relTol * zExpected + absTol) {
+    float tol = relTol * zExpected + absTol;
+    ivec2 fSize = textureSize(frameDepth, 0);
+    vec2 invSize = 1.0 / vec2(fSize);
+
+    // Continuous solid surface across all 4 bilinear taps -> crisp hardware bilinear sample
+    float dMax = max(max(d0, d1), max(d2, d3));
+    if (dMax < 0.99999) {
+        float z0 = linearDepthFromSample((vec2(c0) + 0.5) * invSize, d0, invFrameProj);
+        float z1 = linearDepthFromSample((vec2(c1) + 0.5) * invSize, d1, invFrameProj);
+        float z2 = linearDepthFromSample((vec2(c2) + 0.5) * invSize, d2, invFrameProj);
+        float z3 = linearDepthFromSample((vec2(c3) + 0.5) * invSize, d3, invFrameProj);
+        float zMin = min(min(z0, z1), min(z2, z3));
+        float zMax = max(max(z0, z1), max(z2, z3));
+        if (zMax - zMin <= 0.12 * zMin + 0.08) {
+            float zAvg = 0.25 * (z0 + z1 + z2 + z3);
+            if (abs(zAvg - zExpected) > tol) {
+                return false;
+            }
+            outColor = texture(frameColor, uvSrc).rgb;
+            return true;
+        }
+    }
+
+    // Silhouette / mixed sky-solid quad -> pick single closest-depth valid solid corner (prevents edge bleed!)
+    ivec2 corners[4] = ivec2[4](c0, c1, c2, c3);
+    float ds[4] = float[4](d0, d1, d2, d3);
+    float bestErr = 1e30;
+    ivec2 bestC = c0;
+    bool found = false;
+    for (int i = 0; i < 4; i++) {
+        if (ds[i] < 0.99999 && ds[i] > 1e-5) {
+            float zi = linearDepthFromSample((vec2(corners[i]) + 0.5) * invSize, ds[i], invFrameProj);
+            float err = abs(zi - zExpected);
+            if (err < bestErr) {
+                bestErr = err;
+                bestC = corners[i];
+                found = true;
+            }
+        }
+    }
+    if (!found || bestErr > tol) {
         return false;
     }
-    outColor = texture(frameColor, uvSrc).rgb;
+    outColor = texelFetch(frameColor, bestC, 0).rgb;
     return true;
 }
 
@@ -92,11 +160,119 @@ bool trySkySample(
     if (uvSky.x < 0.0 || uvSky.x > 1.0 || uvSky.y < 0.0 || uvSky.y > 1.0) {
         return false;
     }
-    float dSky = texture(frameDepth, uvSky).r;
-    if (dSky < 0.99999) {
+
+    ivec2 c0, c1, c2, c3;
+    computeFootprint2x2(frameDepth, uvSky, c0, c1, c2, c3);
+    float d0 = texelFetch(frameDepth, c0, 0).r;
+    float d1 = texelFetch(frameDepth, c1, 0).r;
+    float d2 = texelFetch(frameDepth, c2, 0).r;
+    float d3 = texelFetch(frameDepth, c3, 0).r;
+
+    // Never bleed masked hand colors into sky
+    float dMin = min(min(d0, d1), min(d2, d3));
+    if (dMin <= 1e-5) {
         return false;
     }
-    outColor = texture(frameColor, uvSky).rgb;
+    // Pure sky across all 4 taps -> smooth hardware bilinear
+    if (dMin >= 0.99999) {
+        outColor = texture(frameColor, uvSky).rgb;
+        return true;
+    }
+    // Mixed sky/silhouette foliage edge -> point sample nearest texel if it's truly sky
+    ivec2 fSize = textureSize(frameDepth, 0);
+    ivec2 cNear = clamp(ivec2(uvSky * vec2(fSize)), ivec2(0), fSize - ivec2(1));
+    if (texelFetch(frameDepth, cNear, 0).r >= 0.99999) {
+        outColor = texelFetch(frameColor, cNear, 0).rgb;
+        return true;
+    }
+    return false;
+}
+
+bool tryPureRotationSample(
+    vec3 rayDir,
+    mat4 curToFrame,
+    mat4 frameProj,
+    mat4 invFrameProj,
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    out vec3 outColor,
+    out float outZ
+) {
+    vec3 dirSrc = mat3(curToFrame) * rayDir;
+    vec4 clipSrc = frameProj * vec4(dirSrc, 0.0);
+    if (clipSrc.w <= 1e-5) {
+        return false;
+    }
+    vec2 uvSrc = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
+    if (uvSrc.x < 0.0 || uvSrc.x > 1.0 || uvSrc.y < 0.0 || uvSrc.y > 1.0) {
+        return false;
+    }
+    if (isHandSentinelFootprint(frameDepth, uvSrc)) {
+        return false;
+    }
+    ivec2 fSize = textureSize(frameDepth, 0);
+    ivec2 cNear = clamp(ivec2(uvSrc * vec2(fSize)), ivec2(0), fSize - ivec2(1));
+    float dCenter = texelFetch(frameDepth, cNear, 0).r;
+    outZ = (dCenter >= 0.99999) ? ubo.params.w : linearDepthFromSample(uvSrc, dCenter, invFrameProj);
+    outColor = texture(frameColor, uvSrc).rgb;
+    return true;
+}
+
+// Frustum out-of-bounds edge continuation: when fast camera flicks exceed the Overscan margin,
+// extend the nearest adjacent source-frame boundary block/grass/sky color with a gentle 5-tap border filter
+// instead of dumping a wide screen-edge strip into coarse sky-biased Push-Pull (white/grey blocks or black bars).
+bool tryOutOfBoundsEdgeFill(
+    vec3 rayDir,
+    mat4 curToFrame,
+    mat4 frameProj,
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    out vec3 outColor
+) {
+    vec3 dirSrc = mat3(curToFrame) * rayDir;
+    vec4 clipSrc = frameProj * vec4(dirSrc, 0.0);
+    bool behindPlane = (clipSrc.w <= 1e-5);
+    vec2 uvEdge;
+    if (!behindPlane) {
+        uvEdge = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
+        if (uvEdge.x >= 0.0 && uvEdge.x <= 1.0 && uvEdge.y >= 0.0 && uvEdge.y <= 1.0) {
+            // Inside source frustum -> genuine internal disocclusion hole, let Push-Pull handle it
+            return false;
+        }
+    } else {
+        // Extreme >90 deg flick: project onto the nearest side border preserving vertical elevation
+        float xyLen = max(length(dirSrc.xy), 1e-3);
+        vec3 clampedDir = vec3(dirSrc.xy, -0.05 * xyLen);
+        vec4 cFallback = frameProj * vec4(clampedDir, 0.0);
+        if (cFallback.w <= 1e-5) {
+            return false;
+        }
+        uvEdge = (cFallback.xy / cFallback.w) * 0.5 + 0.5;
+    }
+
+    ivec2 fSize = textureSize(frameColor, 0);
+    vec2 invSize = 1.0 / vec2(fSize);
+    vec2 margin = 2.5 * invSize;
+    vec2 uvClamped = clamp(uvEdge, margin, vec2(1.0) - margin);
+
+    bool horizOob = (uvEdge.x < 0.0 || uvEdge.x > 1.0);
+    vec2 tangentStep = horizOob ? vec2(0.0, 2.0 * invSize.y) : vec2(2.0 * invSize.x, 0.0);
+    const float weights[5] = float[5](0.12, 0.22, 0.32, 0.22, 0.12);
+
+    vec3 sumRgb = vec3(0.0);
+    float sumW = 0.0;
+    for (int i = -2; i <= 2; i++) {
+        vec2 suv = clamp(uvClamped + float(i) * tangentStep, margin, vec2(1.0) - margin);
+        if (!isHandSentinelFootprint(frameDepth, suv)) {
+            float w = weights[i + 2];
+            sumRgb += texture(frameColor, suv).rgb * w;
+            sumW += w;
+        }
+    }
+    if (sumW <= 1e-5) {
+        return false;
+    }
+    outColor = sumRgb / sumW;
     return true;
 }
 
@@ -116,6 +292,37 @@ void main() {
     vec3 pNear = nearH.xyz / nearH.w;
     vec3 pFar  = farH.xyz  / farH.w;
     vec3 rayDir = pFar - pNear;
+
+    // -------------------------------------------------------------------------
+    // Pure 3DoF Iris Hand-Mask Aware Path (ubo.histDims.z < 0.5)
+    // -------------------------------------------------------------------------
+    if (ubo.histDims.z < 0.5) {
+        vec3 col;
+        float zOut;
+        if (tryPureRotationSample(rayDir, ubo.curToSrc, ubo.worldProj, ubo.invWorldProj,
+                uCurWorldColor, uCurWorldDepth, col, zOut)) {
+            imageStore(uWarpColor, px, vec4(col, 1.0));
+            imageStore(uWarpDepth, px, vec4(zOut, 0.0, 0.0, 0.0));
+            return;
+        }
+        if (ubo.flags.z > 0.5) {
+            if (tryPureRotationSample(rayDir, ubo.curToHist, ubo.histWorldProj, ubo.invHistWorldProj,
+                    uHistWorldColor, uHistWorldDepth, col, zOut)) {
+                imageStore(uWarpColor, px, vec4(col, 1.0));
+                imageStore(uWarpDepth, px, vec4(zOut, 0.0, 0.0, 0.0));
+                return;
+            }
+        }
+        vec3 edgeCol;
+        if (tryOutOfBoundsEdgeFill(rayDir, ubo.curToSrc, ubo.worldProj, uCurWorldColor, uCurWorldDepth, edgeCol)) {
+            imageStore(uWarpColor, px, vec4(edgeCol, 1.0));
+            imageStore(uWarpDepth, px, vec4(ubo.params.w, 0.0, 0.0, 0.0));
+            return;
+        }
+        imageStore(uWarpColor, px, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(uWarpDepth, px, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
 
     // -------------------------------------------------------------------------
     // Layer 1: Exact Backward 6DoF Shading from Current Frame via Splat Z-Buffer
@@ -170,7 +377,16 @@ void main() {
         }
     }
 
-    // Unfilled disocclusion hole -> Layer 3 Depth-Aware Push-Pull will fill from background
+    // Fast-turn out-of-bounds frustum edge -> fill smoothly from nearest adjacent border blocks/sky
+    // (internal disocclusion holes inside [0,1] still fall through to Layer 3 Depth-Aware Push-Pull)
+    vec3 edgeCol;
+    if (tryOutOfBoundsEdgeFill(rayDir, ubo.curToSrc, ubo.worldProj, uCurWorldColor, uCurWorldDepth, edgeCol)) {
+        imageStore(uWarpColor, px, vec4(edgeCol, 1.0));
+        imageStore(uWarpDepth, px, vec4(ubo.params.w, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Unfilled internal disocclusion hole -> Layer 3 Depth-Aware Push-Pull will fill from background
     imageStore(uWarpColor, px, vec4(0.0, 0.0, 0.0, 0.0));
     imageStore(uWarpDepth, px, vec4(0.0, 0.0, 0.0, 0.0));
 }

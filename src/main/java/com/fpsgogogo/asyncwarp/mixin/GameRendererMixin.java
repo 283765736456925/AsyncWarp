@@ -6,12 +6,17 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.PostChain;
+import net.minecraft.util.Mth;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -37,7 +42,36 @@ public abstract class GameRendererMixin {
     private boolean effectActive;
 
     @Shadow
+    private float fov;
+
+    @Shadow
+    private float oldFov;
+
+    @Shadow
     public abstract float getDepthFar();
+
+    @Unique
+    private double asyncwarp$lastWorldFovDeg = 70.0;
+
+    @Unique
+    private float asyncwarp$lastWorldFovMod = 1.0f;
+
+    @Inject(method = "tickFov", at = @At("TAIL"))
+    private void asyncwarp$onTickFov(CallbackInfo ci) {
+        float target = 1.0F;
+        if (this.minecraft.getCameraEntity() instanceof AbstractClientPlayer player) {
+            target = player.getFieldOfViewModifier();
+        }
+        AsyncWarpController.get().getTrajectoryTracker().onFovTicked(this.oldFov, this.fov, target);
+    }
+
+    @Inject(method = "getFov", at = @At("RETURN"))
+    private void asyncwarp$captureWorldFov(Camera camera, float partialTicks, boolean useFOVSetting, CallbackInfoReturnable<Double> cir) {
+        if (useFOVSetting) {
+            this.asyncwarp$lastWorldFovDeg = cir.getReturnValueD();
+            this.asyncwarp$lastWorldFovMod = Mth.lerp(partialTicks, this.oldFov, this.fov);
+        }
+    }
 
     /**
      * Expands the projection matrix symmetrically (m00 /= scaleX, m11 /= scaleY) while rendering
@@ -90,25 +124,39 @@ public abstract class GameRendererMixin {
     }
 
     /**
-     * Captures the EXACT final world projection matrix (including Overscan, bobHurt, bobView, confusion)
-     * and camera pose right when GameRenderer submits it to RenderSystem.
+     * Captures the FINAL combined (projectionMatrix, frustumMatrix) and camera pose right before
+     * LevelRenderer.renderLevel executes. This runs AFTER Iris's MixinModelViewBobbing redirects
+     * bobHurt/bobView/confusion from projectionMatrix into frustumMatrix, so both Vanilla and
+     * Iris shaderpacks share the exact same unified effectiveWorldProj = P * (MV * R(q)).
      */
     @WrapOperation(
             method = "renderLevel",
             at = @At(
                     value = "INVOKE",
-                    target = "Lnet/minecraft/client/renderer/GameRenderer;resetProjectionMatrix(Lorg/joml/Matrix4f;)V",
-                    ordinal = 0
+                    target = "Lnet/minecraft/client/renderer/LevelRenderer;renderLevel(Lnet/minecraft/client/DeltaTracker;ZLnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/GameRenderer;Lnet/minecraft/client/renderer/LightTexture;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"
             )
     )
-    private void asyncwarp$captureWorldProjectionAndPose(GameRenderer instance, Matrix4f worldProjWithBob, Operation<Void> original) {
+    private void asyncwarp$captureWorldMatricesAndPose(
+            LevelRenderer levelRenderer,
+            DeltaTracker deltaTracker,
+            boolean renderBlockOutline,
+            Camera camera,
+            GameRenderer gameRenderer,
+            LightTexture lightTexture,
+            Matrix4f frustumMatrix,
+            Matrix4f projectionMatrix,
+            Operation<Void> original
+    ) {
         AsyncWarpController.get().onWorldCameraCaptured(
                 this.minecraft,
-                this.mainCamera,
-                worldProjWithBob,
-                this.getDepthFar()
+                camera,
+                frustumMatrix,
+                projectionMatrix,
+                this.getDepthFar(),
+                this.asyncwarp$lastWorldFovDeg,
+                this.asyncwarp$lastWorldFovMod
         );
-        original.call(instance, worldProjWithBob);
+        original.call(levelRenderer, deltaTracker, renderBlockOutline, camera, gameRenderer, lightTexture, frustumMatrix, projectionMatrix);
     }
 
     /**

@@ -12,7 +12,7 @@ layout(set = 0, binding = 5) uniform sampler2D uCoarseDepth;
 layout(set = 0, binding = 6, r32f) uniform image2D uFinePyrDepth;
 
 layout(push_constant) uniform PushParams {
-    // x = dstW, y = dstH, z = mode (0=intermediate pyramid push, 1=final composite with push-pull, 2=final composite black holes)
+    // x = dstW, y = dstH, z = mode (0=intermediate pyramid push, 1=final composite with push-pull, 2=final composite black holes), w = swizzleBgra (0/1)
     ivec4 info;
 } pc;
 
@@ -50,12 +50,15 @@ bool sampleBackgroundFiltered(vec2 uv, out vec3 outRgb, out float outDepth) {
         return false;
     }
 
+    const float BG_DEPTH_CAP = 20.0;
+    float maxEffZ = min(maxZ, BG_DEPTH_CAP);
     vec3 sumRgb = vec3(0.0);
     float sumW = 0.0;
-    float denom = max(maxZ, 0.25);
+    float denom = max(maxEffZ, 0.25);
     for (int i = 0; i < 4; i++) {
         if (cols[i].a > 0.001) {
-            float relDiff = max(0.0, maxZ - deps[i]) / denom;
+            float effZ = min(deps[i], BG_DEPTH_CAP);
+            float relDiff = max(0.0, maxEffZ - effZ) / denom;
             float w = max(bw[i], 0.02) * cols[i].a * exp(-12.0 * relDiff);
             sumRgb += (cols[i].rgb / cols[i].a) * w;
             sumW += w;
@@ -102,9 +105,103 @@ void main() {
     vec3 worldRgb = warped.rgb;
     if (warped.a < 0.5) {
         if (mode == 1) {
-            vec3 fillRgb;
-            float fillZ;
-            worldRgb = sampleBackgroundFiltered(uv, fillRgb, fillZ) ? fillRgb : vec3(0.0);
+            ivec2 cSize = textureSize(uCoarseDepth, 0);
+            int cx = clamp(px.x >> 1, 0, cSize.x - 1);
+            int cy = clamp(px.y >> 1, 0, cSize.y - 1);
+
+            // Fast-path for 1-2px thin horizontal splat cracks on foreshortened far ground near the horizon:
+            // fill locally from valid pixels directly above & below instead of scanning horizontally across the screen
+            // (prevents distant sheep/mobs on the same scanline from smearing into thin horizontal streaks).
+            bool filledThinCrack = false;
+            int yUp = max(0, px.y - 1);
+            int yDn = min(dstH - 1, px.y + 1);
+            vec4 sUp = imageLoad(uFullWarpColor, ivec2(px.x, yUp));
+            vec4 sDn = imageLoad(uFullWarpColor, ivec2(px.x, yDn));
+            if (sUp.a < 0.5 && px.y >= 2) {
+                yUp = px.y - 2;
+                sUp = imageLoad(uFullWarpColor, ivec2(px.x, yUp));
+            }
+            if (sDn.a < 0.5 && px.y + 2 < dstH) {
+                yDn = px.y + 2;
+                sDn = imageLoad(uFullWarpColor, ivec2(px.x, yDn));
+            }
+            if (sUp.a >= 0.5 && sDn.a >= 0.5) {
+                float zUp = texelFetch(uCoarseDepth, ivec2(cx, clamp(yUp >> 1, 0, cSize.y - 1)), 0).r;
+                float zDn = texelFetch(uCoarseDepth, ivec2(cx, clamp(yDn >> 1, 0, cSize.y - 1)), 0).r;
+                const float CRACK_BG_CAP = 20.0;
+                float eUp = min(zUp, CRACK_BG_CAP);
+                float eDn = min(zDn, CRACK_BG_CAP);
+                // Only treat as continuous thin crack when neither side is a close foreground occluder against sky
+                if (min(eUp, eDn) >= 4.0 && abs(eUp - eDn) <= 0.35 * max(eUp, eDn) + 1.5) {
+                    float wUp = (zUp >= zDn) ? 0.6 : 0.4;
+                    worldRgb = mix(sDn.rgb, sUp.rgb, wUp);
+                    filledThinCrack = true;
+                }
+            }
+
+            if (!filledThinCrack) {
+                vec3 ppRgb = vec3(0.0);
+                float ppZ = 0.0;
+                bool hasPp = sampleBackgroundFiltered(uv, ppRgb, ppZ);
+                worldRgb = hasPp ? ppRgb : vec3(0.0);
+
+                // Targeted sky-below-horizon guard ONLY:
+                // Only intervenes when Push-Pull pulled pure sky (ppZ >= 180) down into a hole whose BOTH left
+                // and right same-row neighbors are distant non-sky terrain (12 <= z < 150).
+                // Never triggers on trees against sky, screen-edge buildings, or nearby houses/mobs (zero barcode smearing!).
+                if (hasPp && ppZ >= 180.0) {
+                    bool foundL = false, foundR = false;
+                    int distL = 0, distR = 0;
+                    vec3 colL = vec3(0.0), colR = vec3(0.0);
+                    float zL = 0.0, zR = 0.0;
+
+                    int xCur = px.x;
+                    for (int step = 1; step <= 48; step++) {
+                        int stride = (step <= 12) ? 2 : (step <= 24) ? 4 : (step <= 36) ? 8 : 16;
+                        xCur -= stride;
+                        if (xCur < 0) break;
+                        vec4 s = imageLoad(uFullWarpColor, ivec2(xCur, px.y));
+                        if (s.a >= 0.5) {
+                            int xSafe = max(0, xCur - 2);
+                            vec4 s2 = imageLoad(uFullWarpColor, ivec2(xSafe, px.y));
+                            if (s2.a >= 0.5) { xCur = xSafe; }
+                            ivec2 cp = ivec2(clamp(xCur >> 1, 0, cSize.x - 1), cy);
+                            vec4 cc = texelFetch(uCoarseColor, cp, 0);
+                            zL = texelFetch(uCoarseDepth, cp, 0).r;
+                            colL = (cc.a > 0.001) ? (cc.rgb / cc.a) : s.rgb;
+                            distL = px.x - xCur;
+                            foundL = true;
+                            break;
+                        }
+                    }
+                    xCur = px.x;
+                    for (int step = 1; step <= 48; step++) {
+                        int stride = (step <= 12) ? 2 : (step <= 24) ? 4 : (step <= 36) ? 8 : 16;
+                        xCur += stride;
+                        if (xCur >= dstW) break;
+                        vec4 s = imageLoad(uFullWarpColor, ivec2(xCur, px.y));
+                        if (s.a >= 0.5) {
+                            int xSafe = min(dstW - 1, xCur + 2);
+                            vec4 s2 = imageLoad(uFullWarpColor, ivec2(xSafe, px.y));
+                            if (s2.a >= 0.5) { xCur = xSafe; }
+                            ivec2 cp = ivec2(clamp(xCur >> 1, 0, cSize.x - 1), cy);
+                            vec4 cc = texelFetch(uCoarseColor, cp, 0);
+                            zR = texelFetch(uCoarseDepth, cp, 0).r;
+                            colR = (cc.a > 0.001) ? (cc.rgb / cc.a) : s.rgb;
+                            distR = xCur - px.x;
+                            foundR = true;
+                            break;
+                        }
+                    }
+
+                    // Require BOTH sides to be valid non-sky distant terrain so single-sided buildings/trees never smear
+                    if (foundL && foundR && zL >= 12.0 && zL < 150.0 && zR >= 12.0 && zR < 150.0) {
+                        float wL = 1.0 / float(max(distL, 1));
+                        float wR = 1.0 / float(max(distR, 1));
+                        worldRgb = (colL * wL + colR * wR) / (wL + wR);
+                    }
+                }
+            }
         } else {
             worldRgb = vec3(0.0);
         }
@@ -113,5 +210,8 @@ void main() {
     ivec2 overlayPx = ivec2(px.x, dstH - 1 - px.y);
     vec4 overlay = texelFetch(uOverlayColor, overlayPx, 0);
     vec3 finalRgb = overlay.rgb + worldRgb * (1.0 - overlay.a);
+    if (pc.info.w != 0) {
+        finalRgb = finalRgb.bgr;
+    }
     imageStore(uFinalOut, px, vec4(finalRgb, 1.0));
 }

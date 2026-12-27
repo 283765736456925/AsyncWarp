@@ -25,11 +25,18 @@ public final class OverscanWorldTarget extends RenderTarget {
     public OverscanWorldTarget(int width, int height, boolean enableStencil) {
         super(true);
         this.explicitStencil = enableStencil;
+        this.viewWidth = width;
+        this.viewHeight = height;
+        this.width = width;
+        this.height = height;
         if (enableStencil) {
-            // Keep parent flag consistent for mods querying RenderTarget#isStencilEnabled()
+            // NeoForge's RenderTarget#enableStencil() triggers resize(this.width, this.height) immediately,
+            // so width/height MUST be initialized before calling it (avoids 0x0 IllegalArgumentException!).
             super.enableStencil();
         }
-        this.createBuffers(width, height, false);
+        if (this.frameBufferId == -1) {
+            this.createBuffers(width, height, false);
+        }
         IrisCompat.assignUniqueRenderTargetVersions(this);
     }
 

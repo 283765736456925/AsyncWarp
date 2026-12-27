@@ -39,3 +39,10 @@ run_l2/
 **/src/generated/**/.cache/
 repo/
 !**/src/**/repo/
+
+### Local Notes & Demo Recording ###
+demo_video/
+phase4_test/
+另一个ai给出的提示词.txt
+我的原始提示词.txt
+视频简介.txt

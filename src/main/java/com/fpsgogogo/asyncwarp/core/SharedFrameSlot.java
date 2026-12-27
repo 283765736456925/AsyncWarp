@@ -18,6 +18,7 @@ import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkExportMemoryAllocateInfo;
 import org.lwjgl.vulkan.VkExportSemaphoreCreateInfo;
 import org.lwjgl.vulkan.VkExternalMemoryImageCreateInfo;
+import org.lwjgl.vulkan.VkFenceCreateInfo;
 import org.lwjgl.vulkan.VkImageCreateInfo;
 import org.lwjgl.vulkan.VkImageMemoryRequirementsInfo2;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
@@ -32,7 +33,7 @@ import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
 import org.lwjgl.vulkan.VkSemaphoreGetWin32HandleInfoKHR;
 
 import java.nio.LongBuffer;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * One zero-copy GL<->Vulkan shared frame slot for Phase 2 (6DoF + Overscan + Hand/HUD separation):
@@ -42,6 +43,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *  - vkGlDoneSem  (external binary semaphore): GL signals after blitting -> VK waits before warp
  */
 public final class SharedFrameSlot {
+    public static final int STATE_FREE = 0;
+    public static final int STATE_GL_PENDING_SUBMIT = 1;
+    public static final int STATE_VK_WATCHING = 2;
+    public static final int STATE_READY = 3;
+    public static final int STATE_GL_WRITING = 4;
+
     public final int slotIndex;
     public final int worldWidth;
     public final int worldHeight;
@@ -71,8 +78,9 @@ public final class SharedFrameSlot {
     private final long overlayColorWin32Handle;
     private final long overlayColorAllocSize;
 
-    // External GL -> VK sync semaphore
+    // External GL -> VK sync semaphore & per-slot completion fence
     public final long vkGlDoneSem;
+    public final long vkReadyFence;
     private final long semWin32Handle;
 
     // OpenGL imported objects (valid only after importIntoOpenGL on RenderThread)
@@ -88,7 +96,9 @@ public final class SharedFrameSlot {
     private boolean glImported;
 
     // Synchronization & metadata
-    public final AtomicBoolean glDoneSemPending = new AtomicBoolean(false);
+    public final AtomicInteger state = new AtomicInteger(STATE_FREE);
+    public volatile long publishSeq = 0L;
+    public volatile boolean presentedAtLeastOnce = false;
     public volatile FramePose pose = FramePose.passthrough(0, 1, 1, 0L);
     public volatile long exportTimeNanos = 0L;
 
@@ -100,7 +110,7 @@ public final class SharedFrameSlot {
             long vkWorldColorImage, long vkWorldColorMemory, long vkWorldColorView, long worldColorWin32Handle, long worldColorAllocSize,
             long vkWorldDepthImage, long vkWorldDepthMemory, long vkWorldDepthView, long worldDepthWin32Handle, long worldDepthAllocSize,
             long vkOverlayColorImage, long vkOverlayColorMemory, long vkOverlayColorView, long overlayColorWin32Handle, long overlayColorAllocSize,
-            long vkGlDoneSem, long semWin32Handle
+            long vkGlDoneSem, long vkReadyFence, long semWin32Handle
     ) {
         this.slotIndex = slotIndex;
         this.worldWidth = worldWidth;
@@ -125,6 +135,7 @@ public final class SharedFrameSlot {
         this.overlayColorWin32Handle = overlayColorWin32Handle;
         this.overlayColorAllocSize = overlayColorAllocSize;
         this.vkGlDoneSem = vkGlDoneSem;
+        this.vkReadyFence = vkReadyFence;
         this.semWin32Handle = semWin32Handle;
     }
 
@@ -141,7 +152,7 @@ public final class SharedFrameSlot {
         long wColorImg = 0, wColorMem = 0, wColorView = 0, wColorHandle = 0, wColorSize = 0;
         long wDepthImg = 0, wDepthMem = 0, wDepthView = 0, wDepthHandle = 0, wDepthSize = 0;
         long oColorImg = 0, oColorMem = 0, oColorView = 0, oColorHandle = 0, oColorSize = 0;
-        long sem = 0, semHandle = 0;
+        long sem = 0, readyFence = 0, semHandle = 0;
 
         int vkDepthFmt = stencilDepth ? VK10.VK_FORMAT_D32_SFLOAT_S8_UINT : VK10.VK_FORMAT_D32_SFLOAT;
 
@@ -211,6 +222,13 @@ public final class SharedFrameSlot {
                     "vkGetSemaphoreWin32HandleKHR(slot)");
             semHandle = pSemHandle.get(0);
 
+            // 5. Per-slot unsignaled fence for non-blocking GL->VK completion promotion
+            VkFenceCreateInfo fenceCi = VkFenceCreateInfo.calloc(stack)
+                    .sType(VK10.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+            LongBuffer pFence = stack.mallocLong(1);
+            checkVk(VK10.vkCreateFence(device, fenceCi, null, pFence), "vkCreateFence(slot)");
+            readyFence = pFence.get(0);
+
             return new SharedFrameSlot(
                     slotIndex,
                     worldWidth, worldHeight,
@@ -219,9 +237,10 @@ public final class SharedFrameSlot {
                     wColorImg, wColorMem, wColorView, wColorHandle, wColorSize,
                     wDepthImg, wDepthMem, wDepthView, wDepthHandle, wDepthSize,
                     oColorImg, oColorMem, oColorView, oColorHandle, oColorSize,
-                    sem, semHandle
+                    sem, readyFence, semHandle
             );
         } catch (RuntimeException e) {
+            if (readyFence != 0) VK10.vkDestroyFence(device, readyFence, null);
             if (semHandle != 0) Win32Util.closeHandle(semHandle);
             if (sem != 0) VK10.vkDestroySemaphore(device, sem, null);
             if (oColorHandle != 0) Win32Util.closeHandle(oColorHandle);
@@ -410,6 +429,7 @@ public final class SharedFrameSlot {
 
     /** Must be called only after Vulkan device idle / no command buffer references this slot. */
     public void destroyVulkanSide(VkDevice device) {
+        if (vkReadyFence != 0) VK10.vkDestroyFence(device, vkReadyFence, null);
         Win32Util.closeHandle(semWin32Handle);
         if (vkGlDoneSem != 0) VK10.vkDestroySemaphore(device, vkGlDoneSem, null);
 

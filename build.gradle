@@ -69,6 +69,9 @@ neoForge {
                 systemProperty 'asyncwarp.phase3IrisTest', 'true'
                 programArguments.addAll('--quickPlaySingleplayer', 'New World')
             }
+            if (project.hasProperty('quickPlayWorld')) {
+                programArguments.addAll('--quickPlaySingleplayer', project.property('quickPlayWorld').toString())
+            }
         }
 
         configureEach {
@@ -86,6 +89,10 @@ neoForge {
 
 configurations {
     runtimeClasspath.extendsFrom localRuntime
+    shadercWinNatives {
+        canBeResolved = true
+        canBeConsumed = false
+    }
     probeRuntime {
         canBeResolved = true
         canBeConsumed = false
@@ -117,12 +124,7 @@ dependencies {
             prefer "${lwjgl_version}"
         }
     }
-    jarJar("org.lwjgl:lwjgl-shaderc:${lwjgl_version}:natives-windows") {
-        version {
-            strictly "[3.3.0,4.0.0)"
-            prefer "${lwjgl_version}"
-        }
-    }
+    shadercWinNatives "org.lwjgl:lwjgl-shaderc:${lwjgl_version}:natives-windows"
 
     // Minimal standalone LWJGL runtime for the 1-second GL/VK interop probe task
     probeRuntime platform("org.lwjgl:lwjgl-bom:${lwjgl_version}")
@@ -156,7 +158,22 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
     into "build/generated/sources/modMetadata"
 }
 
+var extractBundledShadercNative = tasks.register('extractBundledShadercNative', Copy) {
+    from({
+        configurations.shadercWinNatives.collect { zipTree(it) }
+    }) {
+        include 'windows/x64/org/lwjgl/shaderc/shaderc.dll'
+        eachFile { f -> f.path = f.name }
+        includeEmptyDirs = false
+    }
+    into layout.buildDirectory.dir('generated/resources/shadercNatives/assets/asyncwarp/natives/windows/x64')
+}
+
 sourceSets.main.resources.srcDir generateModMetadata
+sourceSets.main.resources.srcDir layout.buildDirectory.dir('generated/resources/shadercNatives')
+tasks.named('processResources').configure {
+    dependsOn extractBundledShadercNative
+}
 neoForge.ideSyncTask generateModMetadata
 
 tasks.withType(JavaCompile).configureEach {

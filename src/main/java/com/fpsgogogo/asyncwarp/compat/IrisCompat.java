@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -42,6 +43,15 @@ public final class IrisCompat {
     private static Method mRtGetDepthNoTranslucents;
     private static Method mRtGetDepthNoHand;
     private static Method mDepthTexGetId;
+    private static Field fRtOwnedFramebuffers;
+    private static Field fRtTargets;
+    private static Method mGlFbGetId;
+    private static Method mGlFbHasDepth;
+    private static Method mGlFbGetColorAttachment;
+    private static Method mIrisRtGetMainTex;
+    private static Method mIrisRtGetAltTex;
+    private static Method mIrisRtGetWidth;
+    private static Method mIrisRtGetHeight;
 
     // Fields mixed into Blaze3D RenderTarget by Iris's MixinRenderTarget
     private static Field fRtIrisDepthVersion;
@@ -76,6 +86,27 @@ public final class IrisCompat {
 
                 Class<?> dtCls = Class.forName("net.irisshaders.iris.targets.DepthTexture");
                 mDepthTexGetId = dtCls.getMethod("getTextureId");
+
+                try {
+                    fRtOwnedFramebuffers = rtCls.getDeclaredField("ownedFramebuffers");
+                    fRtOwnedFramebuffers.setAccessible(true);
+                    fRtTargets = rtCls.getDeclaredField("targets");
+                    fRtTargets.setAccessible(true);
+
+                    Class<?> glFbCls = Class.forName("net.irisshaders.iris.gl.framebuffer.GlFramebuffer");
+                    mGlFbGetId = glFbCls.getMethod("getId");
+                    mGlFbHasDepth = glFbCls.getMethod("hasDepthAttachment");
+                    mGlFbGetColorAttachment = glFbCls.getMethod("getColorAttachment", int.class);
+
+                    Class<?> irisRtCls = Class.forName("net.irisshaders.iris.targets.RenderTarget");
+                    mIrisRtGetMainTex = irisRtCls.getMethod("getMainTexture");
+                    mIrisRtGetAltTex = irisRtCls.getMethod("getAltTexture");
+                    mIrisRtGetWidth = irisRtCls.getMethod("getWidth");
+                    mIrisRtGetHeight = irisRtCls.getMethod("getHeight");
+                } catch (Throwable fboReflectErr) {
+                    fRtOwnedFramebuffers = null;
+                    LOG.warn("[AsyncWarp][Iris] Iris FBO introspection unavailable: {}", fboReflectErr.getMessage());
+                }
 
                 try {
                     fRtIrisDepthVersion = RenderTarget.class.getDeclaredField("iris$depthBufferVersion");
@@ -197,6 +228,64 @@ public final class IrisCompat {
             return true;
         } catch (Throwable t) {
             // Transiently safe during shader reload or dimension change
+            return false;
+        }
+    }
+
+    /**
+     * Returns true iff {@code fboId} is an active Iris {@code GlFramebuffer} belonging to the current
+     * {@code IrisRenderingPipeline}'s {@code RenderTargets} at full overscan resolution ({@code expectedW x expectedH}).
+     *
+     * Explicitly excludes:
+     *  - Non-Iris mod FBOs (e.g. Ars Nouveau's native-sized skyRenderTarget)
+     *  - Iris ShadowRenderTargets (separate shadow FBOs)
+     *  - Iris custom/reduced-size color attachments (e.g. REFLECTION_RES colortex1/colortex7)
+     */
+    public static boolean isIrisFullResFramebuffer(int fboId, int expectedW, int expectedH) {
+        if (fboId <= 0) return false;
+        ensureProbed();
+        if (!irisPresent || fRtOwnedFramebuffers == null || !isShaderPackInUse()) return false;
+        try {
+            Object pm = mGetPipelineManager.invoke(null);
+            if (pm == null) return false;
+            Object pipeline = mGetPipelineNullable.invoke(pm);
+            if (pipeline == null || !cIrisRenderingPipeline.isInstance(pipeline)) return false;
+
+            Object rts = fRenderTargets.get(pipeline);
+            if (rts == null) return false;
+
+            int rtW = (Integer) mRtGetWidth.invoke(rts);
+            int rtH = (Integer) mRtGetHeight.invoke(rts);
+            if (rtW != expectedW || rtH != expectedH) return false;
+
+            List<?> owned = (List<?>) fRtOwnedFramebuffers.get(rts);
+            if (owned == null) return false;
+
+            for (int i = 0, n = owned.size(); i < n; i++) {
+                Object fb = owned.get(i);
+                if (fb == null) continue;
+                if (((Integer) mGlFbGetId.invoke(fb)) != fboId) continue;
+
+                int color0 = (Integer) mGlFbGetColorAttachment.invoke(fb, 0);
+                if (color0 > 0) {
+                    Object[] targets = (Object[]) fRtTargets.get(rts);
+                    if (targets != null) {
+                        for (Object rt : targets) {
+                            if (rt == null) continue;
+                            int mainTex = (Integer) mIrisRtGetMainTex.invoke(rt);
+                            int altTex = (Integer) mIrisRtGetAltTex.invoke(rt);
+                            if (mainTex == color0 || altTex == color0) {
+                                int w = (Integer) mIrisRtGetWidth.invoke(rt);
+                                int h = (Integer) mIrisRtGetHeight.invoke(rt);
+                                return w == expectedW && h == expectedH;
+                            }
+                        }
+                    }
+                }
+                return Boolean.TRUE.equals(mGlFbHasDepth.invoke(fb));
+            }
+            return false;
+        } catch (Throwable t) {
             return false;
         }
     }
