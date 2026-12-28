@@ -7,6 +7,8 @@ issueTrackerURL="https://github.com/283765736456925/AsyncWarp/issues"
 modId="${mod_id}"
 version="${mod_version}"
 displayName="${mod_name}"
+authors="${mod_authors}"
+logoFile="asyncwarp_icon.png"
 displayURL="https://github.com/283765736456925/AsyncWarp"
 description='''
 Software 6DoF Async Reprojection (Frame Warp) + Symmetric Overscan for Minecraft 1.21.1 NeoForge via OpenGL-to-Vulkan zero-copy interop.
@@ -18,7 +20,7 @@ config="${mod_id}.mixins.json"
 [[dependencies.${mod_id}]]
     modId="neoforge"
     type="required"
-    versionRange="[${neo_version},)"
+    versionRange="${neo_version_range}"
     ordering="NONE"
     side="CLIENT"
 
