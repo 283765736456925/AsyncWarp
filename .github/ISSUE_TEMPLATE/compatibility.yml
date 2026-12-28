@@ -1,0 +1,26 @@
+name: Modpack & Shader Compatibility / 整合包与光影兼容反馈
+description: Report compatibility issues with a specific modpack, shaderpack, or rendering mod
+title: "[Compat] "
+labels: ["compatibility"]
+body:
+  - type: input
+    id: target
+    attributes:
+      label: 涉及的整合包 / 光影 / 模组
+      placeholder: "e.g. Complementary Unbound / JourneyMap / Distant Horizons"
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 现象描述 / Observed Behavior
+      description: 如手部残影、HUD 错位、黑屏、视口偏移等，可附截图或录屏。
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: 环境信息（GPU / 驱动 / NeoForge）
+      placeholder: "e.g. RTX 3080 / Driver 566.xx / NeoForge 21.1.268"
+    validations:
+      required: true

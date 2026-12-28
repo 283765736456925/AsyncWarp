@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases / 下载最新版本
+    url: https://github.com/283765736456925/AsyncWarp/releases
+    about: 下载最新成品 JAR 与查看更新说明

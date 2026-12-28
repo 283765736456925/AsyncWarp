@@ -41,6 +41,7 @@ repo/
 !**/src/**/repo/
 
 ### Local Notes & Demo Recording ###
+HANDOFF.md
 demo_video/
 phase4_test/
 另一个ai给出的提示词.txt

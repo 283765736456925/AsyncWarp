@@ -1,0 +1,37 @@
+name: Bug Report / 问题反馈
+description: Report a crash, rendering artifact, latency issue, or GL-Vulkan interop error
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 简述遇到的问题、触发条件以及预期表现。
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Minecraft & NeoForge 版本 / MC & NeoForge Version
+      placeholder: "e.g. MC 1.21.1 / NeoForge 21.1.268 / AsyncWarp 0.1.0-alpha"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: 显卡型号与驱动版本 / GPU & Driver Version
+      placeholder: "e.g. RTX 4070 / NVIDIA 566.36 / Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: mods
+    attributes:
+      label: 整合包与光影 / Modpack, Sodium & Iris Shaders
+      placeholder: "e.g. ATM10 / Sodium 0.6.x + Iris 1.8.x + BSL"
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或配置文件 / Logs & config.json
+      description: 粘贴 latest.log 中与 [AsyncWarp] 相关的日志片段或 config/asyncwarp/config.json。
+      render: text

@@ -15,28 +15,32 @@ base {
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 
 repositories {
-    maven {
-        name = 'localPclReadOnly'
-        url = uri('E:/games/pcl/.minecraft/libraries')
+    if (project.hasProperty('localMavenRepo')) {
+        maven {
+            name = 'localMavenRepo'
+            url = uri(project.property('localMavenRepo').toString())
+        }
     }
-    maven {
-        name = 'aliyunPublic'
-        url = 'https://maven.aliyun.com/repository/public'
+    if (project.findProperty('useAliyunMirror') == 'true') {
+        maven {
+            name = 'aliyunPublic'
+            url = 'https://maven.aliyun.com/repository/public'
+        }
     }
     mavenCentral()
 }
 
-// Prioritize read-only local cache & Aliyun mirror before remote defaults, keeping official NeoForged/Mojang repos as fallback.
+// Optionally prioritize user-configured local repo or mirror before remote defaults.
 afterEvaluate {
     def aliyun = repositories.findByName('aliyunPublic')
     if (aliyun != null) {
         repositories.remove(aliyun)
         repositories.addFirst(aliyun)
     }
-    def localPcl = repositories.findByName('localPclReadOnly')
-    if (localPcl != null) {
-        repositories.remove(localPcl)
-        repositories.addFirst(localPcl)
+    def localRepo = repositories.findByName('localMavenRepo')
+    if (localRepo != null) {
+        repositories.remove(localRepo)
+        repositories.addFirst(localRepo)
     }
 }
 
