@@ -11,10 +11,60 @@ layout(set = 0, binding = 4, rgba8) writeonly uniform image2D uFinalOut;
 layout(set = 0, binding = 5) uniform sampler2D uCoarseDepth;
 layout(set = 0, binding = 6, r32f) uniform image2D uFinePyrDepth;
 
+layout(set = 0, binding = 7, std140) uniform WarpUniforms {
+    mat4 worldProj;
+    mat4 invWorldProj;
+    mat4 baseProj;
+    mat4 invBaseProj;
+    mat4 histWorldProj;
+    mat4 invHistWorldProj;
+    mat4 srcToCur;
+    mat4 curToSrc;
+    mat4 histToCur;
+    mat4 curToHist;
+    vec4 dims;      // x=outW, y=outH, z=worldW, w=worldH
+    vec4 params;    // x=padX, y=padY, z=nearPlane, w=farPlane
+    vec4 flags;     // x=hasSeparateOverlay, y=doWarp, z=hasHistory, w=usePushPull
+    vec4 histDims;  // x=histWorldW, y=histWorldH, z=use6DoF, w=swizzleBgra
+    vec4 scaleInfo; // x=baseWorldW, y=baseWorldH, z=upscaleMode, w=sharpness
+    vec4 depthProj; // x=curProjM22, y=curProjM32, z=histProjM22, w=histProjM32
+    vec4 shaderInfo;// x=irisShaderActive, y/z/w=reserved
+} ubo;
+
+layout(set = 0, binding = 8) uniform sampler2D uCurWorldColor;
+
 layout(push_constant) uniform PushParams {
-    // x = dstW, y = dstH, z = mode (0=intermediate pyramid push, 1=final composite with push-pull, 2=final composite black holes), w = swizzleBgra (0/1)
+    // x = dstW, y = dstH, z = mode (0=intermediate pyramid push, 1=final composite+push-pull, 2=final composite black holes, 3=world-only+push-pull for RCAS, 4=world-only black holes for RCAS), w = swizzleBgra (0/1)
     ivec4 info;
 } pc;
+
+// Never-black 3DoF fallback when even the 1x1 pyramid is completely empty
+// (e.g., camera inside a wall/entity or 100% of frame shifted out of frustum).
+vec3 sampleFallback3DoF(ivec2 px, int dstW, int dstH) {
+    float ndcX = ((float(px.x) + 0.5) / float(max(dstW, 1))) * 2.0 - 1.0;
+    float ndcY = 1.0 - ((float(px.y) + 0.5) / float(max(dstH, 1))) * 2.0;
+
+    vec4 nearH = ubo.invBaseProj * vec4(ndcX, ndcY, -1.0, 1.0);
+    vec4 farH  = ubo.invBaseProj * vec4(ndcX, ndcY,  1.0, 1.0);
+    vec3 rayDir = (farH.xyz / farH.w) - (nearH.xyz / nearH.w);
+    vec3 dirSrc = mat3(ubo.curToSrc) * rayDir;
+    vec4 clipSrc = ubo.worldProj * vec4(dirSrc, 0.0);
+
+    vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
+    vec2 margin = 2.5 * invSize;
+    vec2 uvFallback = vec2(0.5);
+
+    if (clipSrc.w > 1e-5) {
+        uvFallback = clamp((clipSrc.xy / clipSrc.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
+    } else {
+        float xyLen = max(length(dirSrc.xy), 1e-3);
+        vec4 cFb = ubo.worldProj * vec4(dirSrc.xy, -0.05 * xyLen, 0.0);
+        if (cFb.w > 1e-5) {
+            uvFallback = clamp((cFb.xy / cFb.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
+        }
+    }
+    return texture(uCurWorldColor, uvFallback).rgb;
+}
 
 // 4-tap depth-aware background-weighted filter: eliminates foreground dark halos around silhouettes!
 bool sampleBackgroundFiltered(vec2 uv, out vec3 outRgb, out float outDepth) {
@@ -100,11 +150,15 @@ void main() {
         return;
     }
 
-    // Mode 1/2: Final full-resolution halo-free hole fill + crisp unwarped Hand/2D HUD premultiplied composite
+    // Mode 1/2: Final full-resolution hole fill + crisp unwarped Hand/2D HUD premultiplied composite
+    // Mode 3/4: Same hole fill, writing raw worldRgb + validity alpha (1.0=real, 0.0=filled hole) for upscale_rcas.comp
+    bool worldOnly = (mode >= 3);
+    bool usePp = (mode == 1 || mode == 3);
     vec4 warped = imageLoad(uFullWarpColor, px);
     vec3 worldRgb = warped.rgb;
+    float validityAlpha = (warped.a >= 0.5) ? 1.0 : 0.0;
     if (warped.a < 0.5) {
-        if (mode == 1) {
+        if (usePp) {
             ivec2 cSize = textureSize(uCoarseDepth, 0);
             int cx = clamp(px.x >> 1, 0, cSize.x - 1);
             int cy = clamp(px.y >> 1, 0, cSize.y - 1);
@@ -143,7 +197,7 @@ void main() {
                 vec3 ppRgb = vec3(0.0);
                 float ppZ = 0.0;
                 bool hasPp = sampleBackgroundFiltered(uv, ppRgb, ppZ);
-                worldRgb = hasPp ? ppRgb : vec3(0.0);
+                worldRgb = hasPp ? ppRgb : sampleFallback3DoF(px, dstW, dstH);
 
                 // Targeted sky-below-horizon guard ONLY:
                 // Only intervenes when Push-Pull pulled pure sky (ppZ >= 180) down into a hole whose BOTH left
@@ -205,6 +259,11 @@ void main() {
         } else {
             worldRgb = vec3(0.0);
         }
+    }
+
+    if (worldOnly) {
+        imageStore(uFinalOut, px, vec4(worldRgb, validityAlpha));
+        return;
     }
 
     ivec2 overlayPx = ivec2(px.x, dstH - 1 - px.y);

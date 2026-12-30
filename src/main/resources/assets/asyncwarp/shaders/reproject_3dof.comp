@@ -1,5 +1,5 @@
 #version 450
-// AsyncWarp Phase 2 - Fast Path: 1:1 Passthrough, Stationary Overscan Center-Crop, and Pure 3DoF + Hand/HUD Composite
+// AsyncWarp - Fast Path: 1:1 Passthrough, Stationary (1:1 or DG-EASU), and Pure 3DoF (1:1 or DG-EASU) + Hand/HUD Composite
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -18,11 +18,246 @@ layout(set = 0, binding = 0, std140) uniform WarpUniforms {
     vec4 params;    // x=padX, y=padY, z=nearPlane, w=farPlane
     vec4 flags;     // x=hasSeparateOverlay, y=doWarp, z=hasHistory, w=usePushPull
     vec4 histDims;  // x=histWorldW, y=histWorldH, z=use6DoF, w=swizzleBgra
+    vec4 scaleInfo; // x=baseWorldW, y=baseWorldH, z=upscaleMode (0=BILINEAR,1=DG_EASU,2=DG_LANCZOS), w=sharpness
+    vec4 depthProj; // x=curProjM22, y=curProjM32, z=histProjM22, w=histProjM32
+    vec4 shaderInfo;// x=irisShaderActive, y/z/w=reserved
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D uWorldColor;
 layout(set = 0, binding = 2) uniform sampler2D uOverlayColor;
 layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uFinalOut;
+layout(set = 0, binding = 4) uniform sampler2D uWorldDepth;
+
+layout(push_constant) uniform FastPush {
+    // x = worldOnlyOut (0=composite overlay+swizzle to swapchain, 1=write raw worldRgb for RCAS)
+    // y = isDownscaled (0=native 1:1/bilinear, 1=run DG-EASU/DG-Lanczos/Bilinear SR)
+    // z = unused
+    // w = swizzleBgra (0/1)
+    ivec4 info;
+} pc;
+
+float rawToLinearZ(float d, float p22, float p32) {
+    float denom = 2.0 * d - 1.0 + p22;
+    return p32 / (abs(denom) > 1e-6 ? denom : -1e-6);
+}
+
+float linearZToRaw(float z, float p22, float p32) {
+    return 0.5 * (1.0 - p22 + p32 / max(z, 1e-4));
+}
+
+float easuLuma(vec3 c) {
+    return c.b * 0.5 + (c.r * 0.5 + c.g);
+}
+
+void easuSet(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, bool biU, bool biV,
+             float lA, float lB, float lC, float lD, float lE) {
+    float w = 0.0;
+    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (biT) w = pp.x * (1.0 - pp.y);
+    if (biU) w = (1.0 - pp.x) * pp.y;
+    if (biV) w = pp.x * pp.y;
+
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    lenX = lenX > 1e-5 ? (1.0 / lenX) : 0.0;
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    lenY = lenY > 1e-5 ? (1.0 / lenY) : 0.0;
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+}
+
+void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 cLin) {
+    vec2 v;
+    v.x = (off.x * dir.x) + (off.y * dir.y);
+    v.y = (off.x * -dir.y) + (off.y * dir.x);
+    v *= len2;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aC += cLin * w;
+    aW += w;
+}
+
+bool depthTapValid(float d, bool isSky, float dLo, float dHi) {
+    if (d <= 1e-5) return false;
+    if (isSky) return d >= 0.99999;
+    return d < 0.99999 && d >= dLo && d <= dHi;
+}
+
+vec3 sampleUpscaledDepthAware(
+    sampler2D colorTex,
+    sampler2D depthTex,
+    vec2 uvGl,
+    float p22,
+    float p32,
+    int upscaleMode
+) {
+    ivec2 sz = textureSize(colorTex, 0);
+    ivec2 maxPx = sz - ivec2(1);
+    vec2 fp = uvGl * vec2(sz) - vec2(0.5);
+    ivec2 p0 = ivec2(floor(fp));
+    vec2 pp = fp - vec2(p0);
+
+    // Inner 2x2 taps: f=(0,0), g=(1,0), j=(0,1), k=(1,1)
+    ivec2 pf = clamp(p0, ivec2(0), maxPx);
+    ivec2 pg = clamp(p0 + ivec2(1, 0), ivec2(0), maxPx);
+    ivec2 pj = clamp(p0 + ivec2(0, 1), ivec2(0), maxPx);
+    ivec2 pk = clamp(p0 + ivec2(1, 1), ivec2(0), maxPx);
+
+    float df = texelFetch(depthTex, pf, 0).r;
+    float dg = texelFetch(depthTex, pg, 0).r;
+    float dj = texelFetch(depthTex, pj, 0).r;
+    float dk = texelFetch(depthTex, pk, 0).r;
+
+    // Pick nearest valid depth texel as reference (avoids bleeding across silhouettes / hand sentinels)
+    ivec2 pNear = clamp(ivec2(floor(uvGl * vec2(sz))), ivec2(0), maxPx);
+    float dRef = texelFetch(depthTex, pNear, 0).r;
+    if (dRef <= 1e-5) {
+        // Fallback to any non-sentinel inner tap if nearest happened to be masked
+        dRef = (df > 1e-5) ? df : (dg > 1e-5) ? dg : (dj > 1e-5) ? dj : dk;
+        if (dRef <= 1e-5) {
+            return texture(colorTex, uvGl).rgb;
+        }
+    }
+
+    bool isSky = (dRef >= 0.99999);
+    float dLo = 0.0;
+    float dHi = 1.0;
+    if (!isSky) {
+        float zRef = max(0.05, rawToLinearZ(dRef, p22, p32));
+        float tol = 0.08 * zRef + 0.12;
+        float r1 = linearZToRaw(max(0.03, zRef - tol), p22, p32);
+        float r2 = linearZToRaw(zRef + tol, p22, p32);
+        dLo = min(r1, r2);
+        dHi = max(r1, r2);
+    }
+
+    bool okF = depthTapValid(df, isSky, dLo, dHi);
+    bool okG = depthTapValid(dg, isSky, dLo, dHi);
+    bool okJ = depthTapValid(dj, isSky, dLo, dHi);
+    bool okK = depthTapValid(dk, isSky, dLo, dHi);
+
+    vec3 cf = texelFetch(colorTex, pf, 0).rgb;
+    vec3 cg = texelFetch(colorTex, pg, 0).rgb;
+    vec3 cj = texelFetch(colorTex, pj, 0).rgb;
+    vec3 ck = texelFetch(colorTex, pk, 0).rgb;
+
+    // Silhouette / mixed depth inside inner 2x2 -> depth-masked bilinear only (zero halo/bleed!)
+    if (!(okF && okG && okJ && okK)) {
+        float wf = okF ? (1.0 - pp.x) * (1.0 - pp.y) : 0.0;
+        float wg = okG ? pp.x * (1.0 - pp.y) : 0.0;
+        float wj = okJ ? (1.0 - pp.x) * pp.y : 0.0;
+        float wk = okK ? pp.x * pp.y : 0.0;
+        float ws = wf + wg + wj + wk;
+        if (ws > 1e-5) {
+            return (cf * wf + cg * wg + cj * wj + ck * wk) / ws;
+        }
+        return texelFetch(colorTex, pNear, 0).rgb;
+    }
+
+    if (upscaleMode == 0) {
+        return texture(colorTex, uvGl).rgb;
+    }
+
+    // Fetch 8 outer cross taps and apply Neumann boundary replacement on depth discontinuity / hand sentinel
+    ivec2 pb = clamp(p0 + ivec2(0, -1), ivec2(0), maxPx);
+    ivec2 pc = clamp(p0 + ivec2(1, -1), ivec2(0), maxPx);
+    ivec2 pe = clamp(p0 + ivec2(-1, 0), ivec2(0), maxPx);
+    ivec2 ph = clamp(p0 + ivec2(2, 0), ivec2(0), maxPx);
+    ivec2 pi = clamp(p0 + ivec2(-1, 1), ivec2(0), maxPx);
+    ivec2 pl = clamp(p0 + ivec2(2, 1), ivec2(0), maxPx);
+    ivec2 pn = clamp(p0 + ivec2(0, 2), ivec2(0), maxPx);
+    ivec2 po = clamp(p0 + ivec2(1, 2), ivec2(0), maxPx);
+
+    vec3 cb = depthTapValid(texelFetch(depthTex, pb, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, pb, 0).rgb : cf;
+    vec3 cc = depthTapValid(texelFetch(depthTex, pc, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, pc, 0).rgb : cg;
+    vec3 ce = depthTapValid(texelFetch(depthTex, pe, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, pe, 0).rgb : cf;
+    vec3 ch = depthTapValid(texelFetch(depthTex, ph, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, ph, 0).rgb : cg;
+    vec3 ci = depthTapValid(texelFetch(depthTex, pi, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, pi, 0).rgb : cj;
+    vec3 cl = depthTapValid(texelFetch(depthTex, pl, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, pl, 0).rgb : ck;
+    vec3 cn = depthTapValid(texelFetch(depthTex, pn, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, pn, 0).rgb : cj;
+    vec3 co = depthTapValid(texelFetch(depthTex, po, 0).r, isSky, dLo, dHi) ? texelFetch(colorTex, po, 0).rgb : ck;
+
+    vec3 min4 = min(min(cf, cg), min(cj, ck));
+    vec3 max4 = max(max(cf, cg), max(cj, ck));
+
+    // Gamma-2 approximate linear light filtering prevents dark fringes on foliage/glass/lantern edges
+    vec3 bL = cb * cb; vec3 cL = cc * cc;
+    vec3 eL = ce * ce; vec3 fL = cf * cf; vec3 gL = cg * cg; vec3 hL = ch * ch;
+    vec3 iL = ci * ci; vec3 jL = cj * cj; vec3 kL = ck * ck; vec3 lL = cl * cl;
+    vec3 nL = cn * cn; vec3 oL = co * co;
+
+    vec2 dir = vec2(1.0, 0.0);
+    vec2 len2 = vec2(1.0, 1.0);
+    float lob = 0.45;
+    float clp = 1.0 / lob;
+
+    if (upscaleMode == 1) {
+        // DG-EASU: AMD FSR 1.0 directional edge-adaptive kernel
+        float lB = easuLuma(bL); float lC = easuLuma(cL);
+        float lE = easuLuma(eL); float lF = easuLuma(fL); float lG = easuLuma(gL); float lH = easuLuma(hL);
+        float lI = easuLuma(iL); float lJ = easuLuma(jL); float lK = easuLuma(kL); float lL = easuLuma(lL);
+        float lN = easuLuma(nL); float lO = easuLuma(oL);
+
+        vec2 dAcc = vec2(0.0);
+        float lAcc = 0.0;
+        easuSet(dAcc, lAcc, pp, true,  false, false, false, lB, lE, lF, lG, lJ);
+        easuSet(dAcc, lAcc, pp, false, true,  false, false, lC, lF, lG, lH, lK);
+        easuSet(dAcc, lAcc, pp, false, false, true,  false, lF, lI, lJ, lK, lN);
+        easuSet(dAcc, lAcc, pp, false, false, false, true,  lG, lJ, lK, lL, lO);
+
+        float dirLenSq = dot(dAcc, dAcc);
+        bool zro = dirLenSq < (1.0 / 32768.0);
+        if (zro) {
+            dir = vec2(1.0, 0.0);
+        } else {
+            dir = dAcc * inversesqrt(dirLenSq);
+        }
+        float len = lAcc * 0.5;
+        len = clamp(len * len, 0.0, 1.0);
+        float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+        len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+        lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
+        clp = 1.0 / lob;
+    }
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    easuTap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, bL);
+    easuTap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, cL);
+    easuTap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, eL);
+    easuTap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, fL);
+    easuTap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, gL);
+    easuTap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, hL);
+    easuTap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, iL);
+    easuTap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, jL);
+    easuTap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, kL);
+    easuTap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, lL);
+    easuTap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, nL);
+    easuTap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, oL);
+
+    if (aW <= 1e-6) {
+        return texture(colorTex, uvGl).rgb;
+    }
+    vec3 res = sqrt(max(aC / aW, vec3(0.0)));
+    return clamp(res, min4, max4);
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -39,76 +274,93 @@ void main() {
     if (ubo.flags.x < 0.5) {
         vec4 full = texelFetch(uOverlayColor, overlayPx, 0);
         vec3 finalRgb = full.rgb;
-        if (ubo.histDims.w > 0.5) {
+        if (pc.info.w != 0) {
             finalRgb = finalRgb.bgr;
         }
         imageStore(uFinalOut, px, vec4(finalRgb, 1.0));
+        return;
+    }
+
+    int worldW = int(ubo.dims.z);
+    int worldH = int(ubo.dims.w);
+    int padX = int(ubo.params.x);
+    int padY = int(ubo.params.y);
+    int upscaleMode = int(ubo.scaleInfo.z + 0.5);
+    bool isDownscaled = (pc.info.y != 0);
+    vec3 worldRgb = vec3(0.0);
+
+    // 2. Stationary in-world: exact 1:1 crop when native, or DG-EASU/DG-Lanczos when downscaled
+    if (ubo.flags.y < 0.5) {
+        if (!isDownscaled) {
+            ivec2 srcPx = ivec2(
+                clamp(px.x + padX, 0, worldW - 1),
+                clamp(worldH - 1 - (px.y + padY), 0, worldH - 1)
+            );
+            worldRgb = texelFetch(uWorldColor, srcPx, 0).rgb;
+        } else {
+            vec2 uvDisp = (vec2(px) + 0.5) / ubo.dims.xy;
+            vec2 uvGl = vec2(
+                (ubo.params.x + uvDisp.x * ubo.scaleInfo.x) / ubo.dims.z,
+                (ubo.params.y + (1.0 - uvDisp.y) * ubo.scaleInfo.y) / ubo.dims.w
+            );
+            worldRgb = sampleUpscaledDepthAware(
+                    uWorldColor, uWorldDepth, uvGl, ubo.depthProj.x, ubo.depthProj.y, upscaleMode);
+        }
+    } else {
+        // 3. Pure 3DoF rotation warp (with Overscan margins & optional fused SR!)
+        float ndcX = ((float(px.x) + 0.5) / ubo.dims.x) * 2.0 - 1.0;
+        float ndcY = 1.0 - ((float(px.y) + 0.5) / ubo.dims.y) * 2.0;
+
+        vec4 nearH = ubo.invBaseProj * vec4(ndcX, ndcY, -1.0, 1.0);
+        vec4 farH  = ubo.invBaseProj * vec4(ndcX, ndcY,  1.0, 1.0);
+        vec3 rayDir = (farH.xyz / farH.w) - (nearH.xyz / nearH.w);
+
+        vec3 dirSrc = mat3(ubo.curToSrc) * rayDir;
+        vec4 clipSrc = ubo.worldProj * vec4(dirSrc, 0.0);
+
+        if (clipSrc.w > 1e-5) {
+            vec2 uvGl = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
+            if (uvGl.x >= 0.0 && uvGl.x <= 1.0 && uvGl.y >= 0.0 && uvGl.y <= 1.0) {
+                if (isDownscaled) {
+                    worldRgb = sampleUpscaledDepthAware(
+                            uWorldColor, uWorldDepth, uvGl, ubo.depthProj.x, ubo.depthProj.y, upscaleMode);
+                } else {
+                    worldRgb = texture(uWorldColor, uvGl).rgb;
+                }
+            } else {
+                // Fast-turn out-of-bounds: extend nearest adjacent boundary block/sky color softly
+                vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
+                vec2 margin = 2.5 * invSize;
+                vec2 uvClamped = clamp(uvGl, margin, vec2(1.0) - margin);
+                bool horizOob = (uvGl.x < 0.0 || uvGl.x > 1.0);
+                vec2 stepUv = horizOob ? vec2(0.0, 2.0 * invSize.y) : vec2(2.0 * invSize.x, 0.0);
+                worldRgb = 0.12 * texture(uWorldColor, clamp(uvClamped - 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb
+                         + 0.22 * texture(uWorldColor, clamp(uvClamped - 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
+                         + 0.32 * texture(uWorldColor, uvClamped).rgb
+                         + 0.22 * texture(uWorldColor, clamp(uvClamped + 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
+                         + 0.12 * texture(uWorldColor, clamp(uvClamped + 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb;
+            }
+        } else {
+            float xyLen = max(length(dirSrc.xy), 1e-3);
+            vec4 cFb = ubo.worldProj * vec4(dirSrc.xy, -0.05 * xyLen, 0.0);
+            if (cFb.w > 1e-5) {
+                vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
+                vec2 margin = 2.5 * invSize;
+                vec2 uvClamped = clamp((cFb.xy / cFb.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
+                worldRgb = texture(uWorldColor, uvClamped).rgb;
+            }
+        }
+    }
+
+    // World-only mode feeds upscale_rcas.comp (no overlay composite, no BGRA swizzle yet!)
+    if (pc.info.x != 0) {
+        imageStore(uFinalOut, px, vec4(worldRgb, 1.0));
         return;
     }
 
     vec4 overlay = texelFetch(uOverlayColor, overlayPx, 0);
-
-    // 2. Stationary in-world: exact 1:1 integer pixel center crop from Overscan world + crisp Hand/HUD composite
-    if (ubo.flags.y < 0.5) {
-        int worldW = int(ubo.dims.z);
-        int worldH = int(ubo.dims.w);
-        int padX = int(ubo.params.x);
-        int padY = int(ubo.params.y);
-        ivec2 srcPx = ivec2(
-            clamp(px.x + padX, 0, worldW - 1),
-            clamp(worldH - 1 - (px.y + padY), 0, worldH - 1)
-        );
-        vec3 worldRgb = texelFetch(uWorldColor, srcPx, 0).rgb;
-        vec3 finalRgb = overlay.rgb + worldRgb * (1.0 - overlay.a);
-        if (ubo.histDims.w > 0.5) {
-            finalRgb = finalRgb.bgr;
-        }
-        imageStore(uFinalOut, px, vec4(finalRgb, 1.0));
-        return;
-    }
-
-    // 3. Pure 3DoF rotation warp (with Overscan margins!) + crisp Hand/HUD composite
-    float ndcX = ((float(px.x) + 0.5) / ubo.dims.x) * 2.0 - 1.0;
-    float ndcY = 1.0 - ((float(px.y) + 0.5) / ubo.dims.y) * 2.0;
-
-    vec4 nearH = ubo.invBaseProj * vec4(ndcX, ndcY, -1.0, 1.0);
-    vec4 farH  = ubo.invBaseProj * vec4(ndcX, ndcY,  1.0, 1.0);
-    vec3 rayDir = (farH.xyz / farH.w) - (nearH.xyz / nearH.w);
-
-    vec3 dirSrc = mat3(ubo.curToSrc) * rayDir;
-    vec4 clipSrc = ubo.worldProj * vec4(dirSrc, 0.0);
-
-    vec3 worldRgb = vec3(0.0);
-    if (clipSrc.w > 1e-5) {
-        vec2 uvGl = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
-        if (uvGl.x >= 0.0 && uvGl.x <= 1.0 && uvGl.y >= 0.0 && uvGl.y <= 1.0) {
-            worldRgb = texture(uWorldColor, uvGl).rgb;
-        } else {
-            // Fast-turn out-of-bounds: extend nearest adjacent boundary block/sky color softly
-            vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
-            vec2 margin = 2.5 * invSize;
-            vec2 uvClamped = clamp(uvGl, margin, vec2(1.0) - margin);
-            bool horizOob = (uvGl.x < 0.0 || uvGl.x > 1.0);
-            vec2 stepUv = horizOob ? vec2(0.0, 2.0 * invSize.y) : vec2(2.0 * invSize.x, 0.0);
-            worldRgb = 0.12 * texture(uWorldColor, clamp(uvClamped - 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb
-                     + 0.22 * texture(uWorldColor, clamp(uvClamped - 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
-                     + 0.32 * texture(uWorldColor, uvClamped).rgb
-                     + 0.22 * texture(uWorldColor, clamp(uvClamped + 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
-                     + 0.12 * texture(uWorldColor, clamp(uvClamped + 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb;
-        }
-    } else {
-        float xyLen = max(length(dirSrc.xy), 1e-3);
-        vec4 cFb = ubo.worldProj * vec4(dirSrc.xy, -0.05 * xyLen, 0.0);
-        if (cFb.w > 1e-5) {
-            vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
-            vec2 margin = 2.5 * invSize;
-            vec2 uvClamped = clamp((cFb.xy / cFb.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
-            worldRgb = texture(uWorldColor, uvClamped).rgb;
-        }
-    }
-
     vec3 finalRgb = overlay.rgb + worldRgb * (1.0 - overlay.a);
-    if (ubo.histDims.w > 0.5) {
+    if (pc.info.w != 0) {
         finalRgb = finalRgb.bgr;
     }
     imageStore(uFinalOut, px, vec4(finalRgb, 1.0));

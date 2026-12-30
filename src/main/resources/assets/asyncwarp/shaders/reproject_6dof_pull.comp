@@ -10,6 +10,7 @@ layout(set = 0, binding = 3, r32f) writeonly uniform image2D uDstDepth;
 
 layout(push_constant) uniform PullPush {
     ivec4 dims; // x=srcW, y=srcH, z=dstW, w=dstH
+    int flags;  // bit0: shader-aware level-0 boundary erosion (reject TAA/FXAA/Bloom-polluted hole/occluder rims)
 } pc;
 
 void main() {
@@ -22,22 +23,56 @@ void main() {
         return;
     }
 
+    bool shaderErode = ((pc.flags & 1) != 0);
+    ivec2 maxSrc = ivec2(srcW - 1, srcH - 1);
     ivec2 base = dstPx * 2;
     vec4 colors[4];
     float depths[4];
+    float boundaryFactor[4];
     float maxDepth = 0.0;
+    float maxAlpha = 0.0;
     int validCount = 0;
+    bool hasClean = false;
 
     for (int dy = 0; dy < 2; dy++) {
         for (int dx = 0; dx < 2; dx++) {
             int idx = dy * 2 + dx;
-            ivec2 sp = min(base + ivec2(dx, dy), ivec2(srcW - 1, srcH - 1));
+            ivec2 sp = min(base + ivec2(dx, dy), maxSrc);
             vec4 c = texelFetch(uSrcColor, sp, 0);
             float z = texelFetch(uSrcDepth, sp, 0).r;
             colors[idx] = c;
             depths[idx] = z;
+            boundaryFactor[idx] = 1.0;
+
             if (c.a > 0.001) {
+                bool clean = (c.a >= 0.5);
+                if (shaderErode && clean) {
+                    // Demote 1px pixels directly adjacent to a disocclusion hole or a much closer foreground occluder,
+                    // since Iris TAA/FXAA/Bloom often bleeds foreground/ghosting color into that 1px border.
+                    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+                    float fgThresh = z * 0.85 - 0.15;
+                    for (int k = 0; k < 4; k++) {
+                        ivec2 np = clamp(sp + offs[k], ivec2(0), maxSrc);
+                        float na = texelFetch(uSrcColor, np, 0).a;
+                        if (na < 0.5) {
+                            clean = false;
+                            break;
+                        }
+                        float nz = texelFetch(uSrcDepth, np, 0).r;
+                        if (nz > 0.0 && nz < fgThresh) {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    if (!clean) {
+                        boundaryFactor[idx] = 0.06;
+                    }
+                }
+                if (clean) {
+                    hasClean = true;
+                }
                 maxDepth = max(maxDepth, z);
+                maxAlpha = max(maxAlpha, c.a);
                 validCount++;
             }
         }
@@ -60,14 +95,18 @@ void main() {
         if (colors[i].a > 0.001) {
             float effZ = min(depths[i], BG_DEPTH_CAP);
             float relDiff = max(0.0, maxEffZ - effZ) / denom;
-            float w = colors[i].a * exp(-10.0 * relDiff);
+            float w = colors[i].a * boundaryFactor[i] * exp(-10.0 * relDiff);
             sumRgb += (colors[i].rgb / colors[i].a) * w;
             sumW += w;
         }
     }
 
     if (sumW > 1e-6) {
-        imageStore(uDstColor, dstPx, vec4(sumRgb / sumW, 1.0));
+        // Low confidence (0.08 < 0.5) when a cell contains ONLY boundary-contaminated pixels,
+        // so coarser levels outweigh it >12x and push.comp mode 0 cleanly replaces it with interior background.
+        float outConf = hasClean ? 1.0 : (shaderErode ? 0.08 : maxAlpha);
+        vec3 avgRgb = sumRgb / sumW;
+        imageStore(uDstColor, dstPx, vec4(avgRgb * outConf, outConf));
         imageStore(uDstDepth, dstPx, vec4(maxDepth, 0.0, 0.0, 0.0));
     } else {
         imageStore(uDstColor, dstPx, vec4(0.0, 0.0, 0.0, 0.0));

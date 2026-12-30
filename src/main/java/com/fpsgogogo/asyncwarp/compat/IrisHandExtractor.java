@@ -69,29 +69,119 @@ public final class IrisHandExtractor {
             uniform sampler2D uHandMask;
             uniform ivec2 uPad;
             uniform ivec2 uWorldSize;
+            uniform ivec2 uBaseWorldSize;
+            uniform ivec2 uWinSize;
             out vec4 fragColor;
 
+            float catmullRomWeight(float x) {
+                float ax = abs(x);
+                if (ax < 1.0) {
+                    return (1.5 * ax - 2.5) * ax * ax + 1.0;
+                } else if (ax < 2.0) {
+                    return ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0;
+                }
+                return 0.0;
+            }
+
             void main() {
-                ivec2 srcPx = clamp(ivec2(gl_FragCoord.xy) + uPad, ivec2(0), uWorldSize - ivec2(1));
-                if (texelFetch(uHandMask, srcPx, 0).r < 0.5) {
+                // Fast exact 1:1 native path
+                if (uBaseWorldSize == uWinSize) {
+                    ivec2 srcPx = clamp(ivec2(gl_FragCoord.xy) + uPad, ivec2(0), uWorldSize - ivec2(1));
+                    if (texelFetch(uHandMask, srcPx, 0).r < 0.5) {
+                        discard;
+                    }
+                    vec3 rgb = texelFetch(uWorldColor, srcPx, 0).rgb;
+                    fragColor = vec4(rgb, 1.0);
+                    return;
+                }
+
+                // Scaled world path: map native output pixel center into center baseWorld region
+                vec2 srcPos = vec2(uPad) + (gl_FragCoord.xy / vec2(uWinSize)) * vec2(uBaseWorldSize) - vec2(0.5);
+                ivec2 i0 = ivec2(floor(srcPos));
+                vec2 f = srcPos - vec2(i0);
+                ivec2 maxPx = uWorldSize - ivec2(1);
+
+                ivec2 p00 = clamp(i0, ivec2(0), maxPx);
+                ivec2 p10 = clamp(i0 + ivec2(1, 0), ivec2(0), maxPx);
+                ivec2 p01 = clamp(i0 + ivec2(0, 1), ivec2(0), maxPx);
+                ivec2 p11 = clamp(i0 + ivec2(1, 1), ivec2(0), maxPx);
+
+                float m00 = texelFetch(uHandMask, p00, 0).r > 0.5 ? 1.0 : 0.0;
+                float m10 = texelFetch(uHandMask, p10, 0).r > 0.5 ? 1.0 : 0.0;
+                float m01 = texelFetch(uHandMask, p01, 0).r > 0.5 ? 1.0 : 0.0;
+                float m11 = texelFetch(uHandMask, p11, 0).r > 0.5 ? 1.0 : 0.0;
+
+                float bw00 = (1.0 - f.x) * (1.0 - f.y);
+                float bw10 = f.x * (1.0 - f.y);
+                float bw01 = (1.0 - f.x) * f.y;
+                float bw11 = f.x * f.y;
+
+                float rawCov = m00 * bw00 + m10 * bw10 + m01 * bw01 + m11 * bw11;
+                float cov = smoothstep(0.22, 0.78, rawCov);
+                if (cov <= 0.004) {
                     discard;
                 }
-                vec3 rgb = texelFetch(uWorldColor, srcPx, 0).rgb;
-                fragColor = vec4(rgb, 1.0);
+
+                float innerCount = m00 + m10 + m01 + m11;
+                vec3 handRgb;
+                if (innerCount > 3.5) {
+                    // Pure interior: masked 4x4 Catmull-Rom (a=-0.5) clamped to inner 2x2 [min, max]
+                    vec3 c00 = texelFetch(uWorldColor, p00, 0).rgb;
+                    vec3 c10 = texelFetch(uWorldColor, p10, 0).rgb;
+                    vec3 c01 = texelFetch(uWorldColor, p01, 0).rgb;
+                    vec3 c11 = texelFetch(uWorldColor, p11, 0).rgb;
+                    vec3 min4 = min(min(c00, c10), min(c01, c11));
+                    vec3 max4 = max(max(c00, c10), max(c01, c11));
+
+                    vec3 sum = vec3(0.0);
+                    float wSum = 0.0;
+                    for (int dy = -1; dy <= 2; dy++) {
+                        float wy = catmullRomWeight(float(dy) - f.y);
+                        int sy = clamp(i0.y + dy, 0, maxPx.y);
+                        for (int dx = -1; dx <= 2; dx++) {
+                            int sx = clamp(i0.x + dx, 0, maxPx.x);
+                            if (texelFetch(uHandMask, ivec2(sx, sy), 0).r > 0.5) {
+                                float w = catmullRomWeight(float(dx) - f.x) * wy;
+                                sum += texelFetch(uWorldColor, ivec2(sx, sy), 0).rgb * w;
+                                wSum += w;
+                            }
+                        }
+                    }
+                    handRgb = (abs(wSum) > 1e-4) ? clamp(sum / wSum, min4, max4) : (c00 * bw00 + c10 * bw10 + c01 * bw01 + c11 * bw11);
+                } else {
+                    // Silhouette edge: normalized bilinear average of ONLY hand-masked inner taps (zero background bleed!)
+                    vec3 sum = vec3(0.0);
+                    float wSum = 0.0;
+                    if (m00 > 0.5) { sum += texelFetch(uWorldColor, p00, 0).rgb * bw00; wSum += bw00; }
+                    if (m10 > 0.5) { sum += texelFetch(uWorldColor, p10, 0).rgb * bw10; wSum += bw10; }
+                    if (m01 > 0.5) { sum += texelFetch(uWorldColor, p01, 0).rgb * bw01; wSum += bw01; }
+                    if (m11 > 0.5) { sum += texelFetch(uWorldColor, p11, 0).rgb * bw11; wSum += bw11; }
+                    if (wSum > 1e-5) {
+                        handRgb = sum / wSum;
+                    } else {
+                        // Fallback if cov passed near edge with tiny bilinear weight
+                        handRgb = (m00 > 0.5) ? texelFetch(uWorldColor, p00, 0).rgb
+                                : (m10 > 0.5) ? texelFetch(uWorldColor, p10, 0).rgb
+                                : (m01 > 0.5) ? texelFetch(uWorldColor, p01, 0).rgb
+                                : texelFetch(uWorldColor, p11, 0).rgb;
+                    }
+                }
+                // Premultiplied alpha output matching OverlayHudTarget composite convention
+                fragColor = vec4(handRgb * cov, cov);
             }
             """;
 
     private static final String DILATE_H_FRAG = """
             #version 330 core
-            const int RADIUS = 5;
             uniform sampler2D uHandMask;
             uniform ivec2 uWorldSize;
+            uniform int uRadius;
             out float fragMask;
 
             void main() {
                 ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), uWorldSize - ivec2(1));
                 float hit = 0.0;
-                for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+                for (int dx = -uRadius; dx <= uRadius; dx++) {
                     int sx = clamp(px.x + dx, 0, uWorldSize.x - 1);
                     if (texelFetch(uHandMask, ivec2(sx, px.y), 0).r > 0.5) {
                         hit = 1.0;
@@ -104,14 +194,14 @@ public final class IrisHandExtractor {
 
     private static final String MASK_DEPTH_V_FRAG = """
             #version 330 core
-            const int RADIUS = 5;
             uniform sampler2D uHandDilateH;
             uniform ivec2 uWorldSize;
+            uniform int uRadius;
 
             void main() {
                 ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), uWorldSize - ivec2(1));
                 bool hit = false;
-                for (int dy = -RADIUS; dy <= RADIUS; dy++) {
+                for (int dy = -uRadius; dy <= uRadius; dy++) {
                     int sy = clamp(px.y + dy, 0, uWorldSize.y - 1);
                     if (texelFetch(uHandDilateH, ivec2(px.x, sy), 0).r > 0.5) {
                         hit = true;
@@ -152,12 +242,16 @@ public final class IrisHandExtractor {
     private int locExtHandMask = -1;
     private int locExtPad = -1;
     private int locExtWorldSize = -1;
+    private int locExtBaseWorldSize = -1;
+    private int locExtWinSize = -1;
 
     private int locDilateHMask = -1;
     private int locDilateHWorldSize = -1;
+    private int locDilateHRadius = -1;
 
     private int locDepthVDilateH = -1;
     private int locDepthVWorldSize = -1;
+    private int locDepthVRadius = -1;
 
     private boolean ensureInitialized() {
         if (initialized) return !failed;
@@ -178,12 +272,16 @@ public final class IrisHandExtractor {
             locExtHandMask = GL20.glGetUniformLocation(extractProg, "uHandMask");
             locExtPad = GL20.glGetUniformLocation(extractProg, "uPad");
             locExtWorldSize = GL20.glGetUniformLocation(extractProg, "uWorldSize");
+            locExtBaseWorldSize = GL20.glGetUniformLocation(extractProg, "uBaseWorldSize");
+            locExtWinSize = GL20.glGetUniformLocation(extractProg, "uWinSize");
 
             locDilateHMask = GL20.glGetUniformLocation(dilateHProg, "uHandMask");
             locDilateHWorldSize = GL20.glGetUniformLocation(dilateHProg, "uWorldSize");
+            locDilateHRadius = GL20.glGetUniformLocation(dilateHProg, "uRadius");
 
             locDepthVDilateH = GL20.glGetUniformLocation(maskDepthVProg, "uHandDilateH");
             locDepthVWorldSize = GL20.glGetUniformLocation(maskDepthVProg, "uWorldSize");
+            locDepthVRadius = GL20.glGetUniformLocation(maskDepthVProg, "uRadius");
 
             LOG.info("[AsyncWarp][Iris] Compiled IrisHandExtractor 4-pass full-overscan 5px-dilated GL shaders cleanly.");
             return true;
@@ -265,6 +363,7 @@ public final class IrisHandExtractor {
      */
     public boolean extractShadedHandAndMaskWorldDepth(
             int worldFbo, int worldColorTex, int worldW, int worldH,
+            int baseWorldW, int baseWorldH,
             int d0Tex, int d1Tex, int d2Tex,
             int overlayFbo, int overlayColorTex, int winW, int winH,
             int padX, int padY
@@ -324,7 +423,9 @@ public final class IrisHandExtractor {
                 GL20.glUniform2i(locMaskWorldSize, worldW, worldH);
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-                // --- Pass 2: Extract exact undilated shaded hand -> overlayFbo (winW x winH center crop) ---
+                int radius = Math.max(3, Math.min(5, Math.round(5.0f * ((float) baseWorldW / (float) Math.max(1, winW)))));
+
+                // --- Pass 2: Extract shaded hand -> overlayFbo (winW x winH center crop, scaled & mask-AA when downscaled) ---
                 GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, overlayFbo);
                 GL11.glViewport(0, 0, winW, winH);
                 GL11.glColorMask(true, true, true, true);
@@ -336,9 +437,11 @@ public final class IrisHandExtractor {
                 GL20.glUniform1i(locExtHandMask, 1);
                 GL20.glUniform2i(locExtPad, padX, padY);
                 GL20.glUniform2i(locExtWorldSize, worldW, worldH);
+                GL20.glUniform2i(locExtBaseWorldSize, baseWorldW, baseWorldH);
+                GL20.glUniform2i(locExtWinSize, winW, winH);
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-                // --- Pass 3a: Horizontal 5px dilation across FULL overscan -> handDilateHFbo ---
+                // --- Pass 3a: Horizontal adaptive dilation across FULL overscan -> handDilateHFbo ---
                 GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, handDilateHFbo);
                 GL11.glViewport(0, 0, worldW, worldH);
                 GL11.glColorMask(true, false, false, false);
@@ -347,9 +450,10 @@ public final class IrisHandExtractor {
                 bindTex2D(0, handMaskTex);
                 GL20.glUniform1i(locDilateHMask, 0);
                 GL20.glUniform2i(locDilateHWorldSize, worldW, worldH);
+                GL20.glUniform1i(locDilateHRadius, radius);
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-                // --- Pass 3b: Vertical 5px dilation -> worldFbo depth=0.0 across FULL overscan (0, 0, worldW, worldH) ---
+                // --- Pass 3b: Vertical adaptive dilation -> worldFbo depth=0.0 across FULL overscan (0, 0, worldW, worldH) ---
                 // Reads ONLY handDilateHTex (never attached to worldFbo -> zero GL feedback loop!)
                 GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, worldFbo);
                 GL11.glViewport(0, 0, worldW, worldH);
@@ -362,6 +466,7 @@ public final class IrisHandExtractor {
                 bindTex2D(0, handDilateHTex);
                 GL20.glUniform1i(locDepthVDilateH, 0);
                 GL20.glUniform2i(locDepthVWorldSize, worldW, worldH);
+                GL20.glUniform1i(locDepthVRadius, radius);
                 GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
                 return true;
             } finally {

@@ -1,0 +1,126 @@
+#version 450
+// AsyncWarp - World-Only MC-Tuned AMD RCAS Sharpening + Camera Motion Blur + Native-Resolution Hand/2D HUD Composite
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uWorldPost;
+layout(set = 0, binding = 1) uniform sampler2D uOverlayColor;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D uFinalOut;
+
+layout(push_constant) uniform RcasPush {
+    int dstW;
+    int dstH;
+    float sharpness;
+    int swizzleBgra;
+    float previewZoom;
+    float blurVelX;
+    float blurVelY;
+    int frameIndex;
+} pc;
+
+float rcasLuma(vec3 c) {
+    return c.b * 0.5 + (c.r * 0.5 + c.g);
+}
+
+// Temporal Interleaved Gradient Noise (Jimenez 2014) for banding-free directional motion blur
+float ignNoise(vec2 px, int frameIdx) {
+    vec2 p = px + 5.588238 * float(frameIdx & 63);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.dstW || px.y >= pc.dstH) {
+        return;
+    }
+
+    vec2 invDst = 1.0 / vec2(float(pc.dstW), float(pc.dstH));
+    ivec2 maxPx = ivec2(pc.dstW - 1, pc.dstH - 1);
+    vec2 samplePosF = vec2(px) + 0.5;
+    if (pc.previewZoom > 1.001) {
+        vec2 center = vec2(pc.dstW, pc.dstH) * 0.5;
+        samplePosF = center + (samplePosF - center) / pc.previewZoom;
+    }
+    ivec2 samplePx = clamp(ivec2(floor(samplePosF)), ivec2(0), maxPx);
+
+    vec4 eTex = texelFetch(uWorldPost, samplePx, 0);
+    vec3 e = eTex.rgb;
+    float eValid = eTex.a;
+
+    vec2 blurVel = vec2(pc.blurVelX, pc.blurVelY);
+    float blurLen = length(blurVel);
+
+    vec3 worldRgb = e;
+    if (pc.sharpness > 0.005 && blurLen < 0.004) {
+        vec4 bTex = texelFetch(uWorldPost, ivec2(samplePx.x, max(0, samplePx.y - 1)), 0);
+        vec4 dTex = texelFetch(uWorldPost, ivec2(max(0, samplePx.x - 1), samplePx.y), 0);
+        vec4 fTex = texelFetch(uWorldPost, ivec2(min(maxPx.x, samplePx.x + 1), samplePx.y), 0);
+        vec4 hTex = texelFetch(uWorldPost, ivec2(samplePx.x, min(maxPx.y, samplePx.y + 1)), 0);
+
+        // Do not sharpen across Push-Pull hole boundaries (prevents amplifying disocclusion seams)
+        vec3 b = (abs(bTex.a - eValid) <= 0.5) ? bTex.rgb : e;
+        vec3 d = (abs(dTex.a - eValid) <= 0.5) ? dTex.rgb : e;
+        vec3 f = (abs(fTex.a - eValid) <= 0.5) ? fTex.rgb : e;
+        vec3 h = (abs(hTex.a - eValid) <= 0.5) ? hTex.rgb : e;
+
+        // Per-channel min/max AMD RCAS lobe solve (mathematically prevents ringing & bright lantern/sky halos)
+        vec3 mn4 = min(min(b, d), min(f, h));
+        vec3 mx4 = max(max(b, d), max(f, h));
+
+        vec3 lobeMin = -min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+        vec3 lobeMax = (vec3(1.0) - max(mx4, e)) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-5));
+        vec3 lobeRGB = max(lobeMin, lobeMax);
+
+        float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0));
+
+        // High-frequency noise attenuation (reduces distant 16x16 cobblestone/foliage shimmer)
+        float bL = rcasLuma(b);
+        float dL = rcasLuma(d);
+        float eL = rcasLuma(e);
+        float fL = rcasLuma(f);
+        float hL = rcasLuma(h);
+        float mx4L = max(max(bL, dL), max(fL, hL));
+        float mn4L = min(min(bL, dL), min(fL, hL));
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        nz = clamp(abs(nz) / max(max(mx4L, eL) - min(mn4L, eL), 1e-4), 0.0, 1.0);
+        nz = 1.0 - 0.5 * nz;
+
+        // Attenuate sharpening to 25% on Push-Pull filled hole pixels & fade out smoothly during motion blur
+        float holeAtten = mix(0.25, 1.0, eValid);
+        float motionAtten = 1.0 - smoothstep(0.0004, 0.004, blurLen);
+        lobe *= pc.sharpness * nz * holeAtten * motionAtten;
+
+        float rcpL = 1.0 / (1.0 + 4.0 * lobe);
+        worldRgb = clamp((e + lobe * (b + d + f + h)) * rcpL, vec3(0.0), vec3(1.0));
+    }
+
+    // World-only centered 11-tap directional camera motion blur in linear light (gamma ~2.0)
+    if (blurLen > 0.0004) {
+        vec2 baseUv = clamp(samplePosF * invDst, invDst * 0.5, vec2(1.0) - invDst * 0.5);
+        vec2 uvMin = invDst * 0.5;
+        vec2 uvMax = vec2(1.0) - uvMin;
+        float jitter = ignNoise(vec2(px), pc.frameIndex) - 0.5;
+
+        const int TAPS = 11;
+        const float INV_TAPS = 1.0 / float(TAPS);
+        vec3 accumLin = vec3(0.0);
+        for (int i = 0; i < TAPS; i++) {
+            float t = ((float(i) + 0.5 + jitter) * INV_TAPS) - 0.5;
+            vec2 tapUv = clamp(baseUv + blurVel * t, uvMin, uvMax);
+            vec3 c = texture(uWorldPost, tapUv).rgb;
+            accumLin += c * c;
+        }
+        vec3 blurRgb = sqrt(max(accumLin * INV_TAPS, vec3(0.0)));
+        float blurBlend = smoothstep(0.0004, 0.0025, blurLen);
+        worldRgb = mix(worldRgb, blurRgb, blurBlend);
+    }
+
+    // Composite native-resolution unwarped Hand + 2D HUD + text AFTER world-only sharpening & motion blur
+    ivec2 overlayPx = ivec2(px.x, pc.dstH - 1 - px.y);
+    vec4 overlay = texelFetch(uOverlayColor, overlayPx, 0);
+    vec3 finalRgb = overlay.rgb + worldRgb * (1.0 - overlay.a);
+    if (pc.swizzleBgra != 0) {
+        finalRgb = finalRgb.bgr;
+    }
+    imageStore(uFinalOut, px, vec4(finalRgb, 1.0));
+}

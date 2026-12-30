@@ -17,6 +17,10 @@ public final class FramePose {
     public final boolean hasSeparateOverlay;
     /** True when Iris shader mode extracted shaded hand into overlay and stamped 0.0 depth holes in worldTarget. */
     public volatile boolean hasMaskedHandInWorld = false;
+    /** True when an Iris shaderpack pipeline rendered this world frame (enables TAA/FXAA/Bloom silhouette edge decontamination). */
+    public volatile boolean irisShaderActive = false;
+    /** True when this frame belongs to a benchmark wizard live preview warp (auto-pan or RMB drag). */
+    public volatile boolean isPreviewWarp = false;
 
     // Exact Minecraft Camera orientation (degrees) and position (world coords)
     public final float yawDeg;
@@ -29,9 +33,11 @@ public final class FramePose {
     // Exact MC Camera rotation quaternion: camera-space -> world-space
     public final Quaternionf cameraRotation;
 
-    // Viewport & Overscan geometry
+    // Viewport, Render Scale & Overscan geometry
     public final int winWidth;
     public final int winHeight;
+    public final int baseWorldWidth;
+    public final int baseWorldHeight;
     public final int worldWidth;
     public final int worldHeight;
     public final int padX;
@@ -44,6 +50,8 @@ public final class FramePose {
     //  baseProjWithBob  = baseProj * bobMat          (exact un-overscanned screen projection)
     public final float nearPlane;
     public final float farPlane;
+    public final float projM22;
+    public final float projM32;
     public final Matrix4f worldProjWithBob;
     public final Matrix4f invWorldProjWithBob;
     public final Matrix4f baseProjWithBob;
@@ -77,12 +85,16 @@ public final class FramePose {
             Quaternionf cameraRotation,
             int winWidth,
             int winHeight,
+            int baseWorldWidth,
+            int baseWorldHeight,
             int worldWidth,
             int worldHeight,
             int padX,
             int padY,
             float nearPlane,
             float farPlane,
+            float projM22,
+            float projM32,
             Matrix4f worldProjWithBob,
             boolean hasFactorizableBob,
             Matrix4f capturedBobMat,
@@ -108,15 +120,20 @@ public final class FramePose {
 
         this.winWidth = Math.max(1, winWidth);
         this.winHeight = Math.max(1, winHeight);
+        this.baseWorldWidth = Math.max(1, baseWorldWidth);
+        this.baseWorldHeight = Math.max(1, baseWorldHeight);
         this.worldWidth = Math.max(1, worldWidth);
         this.worldHeight = Math.max(1, worldHeight);
         this.padX = Math.max(0, padX);
         this.padY = Math.max(0, padY);
-        this.scaleX = (float) this.worldWidth / (float) this.winWidth;
-        this.scaleY = (float) this.worldHeight / (float) this.winHeight;
+        // True geometric overscan FOV expansion ratio (independent of render resolution scale!)
+        this.scaleX = (float) this.worldWidth / (float) this.baseWorldWidth;
+        this.scaleY = (float) this.worldHeight / (float) this.baseWorldHeight;
 
         this.nearPlane = nearPlane;
         this.farPlane = farPlane;
+        this.projM22 = projM22;
+        this.projM32 = projM32;
 
         this.worldProjWithBob = new Matrix4f(worldProjWithBob);
         this.invWorldProjWithBob = new Matrix4f(worldProjWithBob).invert();
@@ -140,8 +157,16 @@ public final class FramePose {
         this.mcTotalDyAtCapture = mcTotalDyAtCapture;
     }
 
+    public boolean isDownscaled() {
+        return baseWorldWidth != winWidth || baseWorldHeight != winHeight;
+    }
+
     public static FramePose passthrough(long frameIndex, int winW, int winH, long continuityEpoch) {
         long now = System.nanoTime();
+        float near = 0.05f;
+        float far = 256.0f;
+        float m22 = -(far + near) / (far - near);
+        float m32 = -(2.0f * far * near) / (far - near);
         return new FramePose(
                 frameIndex,
                 now,
@@ -154,8 +179,10 @@ public final class FramePose {
                 new Quaternionf(),
                 winW, winH,
                 winW, winH,
+                winW, winH,
                 0, 0,
-                0.05f, 256.0f,
+                near, far,
+                m22, m32,
                 new Matrix4f().identity(),
                 false, new Matrix4f().identity(),
                 false, 70.0, 1.0f,

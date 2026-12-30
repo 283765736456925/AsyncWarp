@@ -6,8 +6,14 @@ import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 /**
  * Zero-hard-dependency reflection bridge for Iris 1.8.x (tested on Iris 1.8.14-beta.1 + MC 1.21.1 NeoForge).
@@ -33,6 +39,19 @@ public final class IrisCompat {
     private static Method mGetCurrentPackName;
     private static Method mGetPipelineManager;
     private static Method mGetPipelineNullable;
+    private static Method mGetIrisConfig;
+    private static Method mReload;
+    private static Method mGetStoredError;
+    private static Method mGetShaderpacksDirectory;
+    private static Method mGetShaderpacksDirectoryManager;
+
+    private static Method mCfgGetShaderPackName;
+    private static Method mCfgSetShaderPackName;
+    private static Method mCfgAreShadersEnabled;
+    private static Method mCfgSetShadersEnabled;
+    private static Method mCfgSave;
+
+    private static Method mDirMgrEnumerate;
 
     private static Class<?> cIrisRenderingPipeline;
     private static Field fRenderTargets;
@@ -57,6 +76,9 @@ public final class IrisCompat {
     private static Field fRtIrisDepthVersion;
     private static Field fRtIrisColorVersion;
 
+    // Static flag net.irisshaders.iris.shadows.ShadowRenderer.ACTIVE (true during shadow map & shadowcomp passes)
+    private static Field fShadowRendererActive;
+
     private IrisCompat() {
     }
 
@@ -69,6 +91,27 @@ public final class IrisCompat {
                 mIsPackInUseQuick = irisCls.getMethod("isPackInUseQuick");
                 mGetCurrentPackName = irisCls.getMethod("getCurrentPackName");
                 mGetPipelineManager = irisCls.getMethod("getPipelineManager");
+
+                try {
+                    mGetIrisConfig = irisCls.getMethod("getIrisConfig");
+                    mReload = irisCls.getMethod("reload");
+                    mGetStoredError = irisCls.getMethod("getStoredError");
+                    mGetShaderpacksDirectory = irisCls.getMethod("getShaderpacksDirectory");
+                    mGetShaderpacksDirectoryManager = irisCls.getMethod("getShaderpacksDirectoryManager");
+
+                    Class<?> cfgCls = Class.forName("net.irisshaders.iris.config.IrisConfig");
+                    mCfgGetShaderPackName = cfgCls.getMethod("getShaderPackName");
+                    mCfgSetShaderPackName = cfgCls.getMethod("setShaderPackName", String.class);
+                    mCfgAreShadersEnabled = cfgCls.getMethod("areShadersEnabled");
+                    mCfgSetShadersEnabled = cfgCls.getMethod("setShadersEnabled", boolean.class);
+                    mCfgSave = cfgCls.getMethod("save");
+
+                    Class<?> mgrCls = Class.forName("net.irisshaders.iris.shaderpack.discovery.ShaderpackDirectoryManager");
+                    mDirMgrEnumerate = mgrCls.getMethod("enumerate");
+                } catch (Throwable cfgErr) {
+                    mGetIrisConfig = null;
+                    LOG.warn("[AsyncWarp][Iris] Iris config/shaderpack management API unavailable: {}", cfgErr.getMessage());
+                }
 
                 Class<?> pmCls = Class.forName("net.irisshaders.iris.pipeline.PipelineManager");
                 mGetPipelineNullable = pmCls.getMethod("getPipelineNullable");
@@ -117,6 +160,14 @@ public final class IrisCompat {
                     LOG.warn("[AsyncWarp][Iris] MixinRenderTarget version fields not found: {}", nsf.getMessage());
                 }
 
+                try {
+                    Class<?> srCls = Class.forName("net.irisshaders.iris.shadows.ShadowRenderer");
+                    fShadowRendererActive = srCls.getField("ACTIVE");
+                } catch (Throwable srErr) {
+                    fShadowRendererActive = null;
+                    LOG.warn("[AsyncWarp][Iris] ShadowRenderer.ACTIVE field unavailable: {}", srErr.getMessage());
+                }
+
                 irisPresent = true;
                 LOG.info("[AsyncWarp][Iris] Detected Iris shader mod; reflection bridge active (versionFields={}).",
                         fRtIrisDepthVersion != null && fRtIrisColorVersion != null);
@@ -147,6 +198,20 @@ public final class IrisCompat {
         }
     }
 
+    /**
+     * Fast zero-alloc check: true while Iris's ShadowRenderer is actively rendering the shadow map
+     * or shadow composite passes (ShadowRenderer.ACTIVE == true).
+     */
+    public static boolean isShadowPassActive() {
+        ensureProbed();
+        if (!irisPresent || fShadowRendererActive == null) return false;
+        try {
+            return fShadowRendererActive.getBoolean(null);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** Returns the active shaderpack name (trimmed, without .zip), or empty string if shaders are OFF. */
     public static String getActiveShaderPackName() {
         ensureProbed();
@@ -161,6 +226,149 @@ public final class IrisCompat {
             return s;
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    /** Returns the shaderpack directory managed by Iris, or null if unavailable. */
+    public static Path getShaderpacksDirectory() {
+        ensureProbed();
+        if (!irisPresent || mGetShaderpacksDirectory == null) return null;
+        try {
+            Object dir = mGetShaderpacksDirectory.invoke(null);
+            return dir instanceof Path p ? p : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Enumerates valid shaderpacks via Iris's ShaderpackDirectoryManager, with directory scan fallback. */
+    public static List<String> enumerateShaderPacks() {
+        ensureProbed();
+        if (!irisPresent) return Collections.emptyList();
+        if (mGetShaderpacksDirectoryManager != null && mDirMgrEnumerate != null) {
+            try {
+                Object mgr = mGetShaderpacksDirectoryManager.invoke(null);
+                if (mgr != null) {
+                    Object res = mDirMgrEnumerate.invoke(mgr);
+                    if (res instanceof List<?> raw) {
+                        List<String> out = new ArrayList<>(raw.size());
+                        for (Object o : raw) {
+                            if (o != null) {
+                                String s = o.toString().trim();
+                                if (!s.isEmpty() && !s.equalsIgnoreCase("(internal)")) {
+                                    out.add(s);
+                                }
+                            }
+                        }
+                        out.sort(String.CASE_INSENSITIVE_ORDER);
+                        return out;
+                    }
+                }
+            } catch (Throwable t) {
+                LOG.warn("[AsyncWarp][Iris] ShaderpackDirectoryManager.enumerate() failed; falling back to directory scan.", t);
+            }
+        }
+        Path dir = getShaderpacksDirectory();
+        if (dir == null || !Files.isDirectory(dir)) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(dir)) {
+            stream.forEach(p -> {
+                String name = p.getFileName().toString();
+                if (Files.isRegularFile(p) && name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip")) {
+                    out.add(name);
+                } else if (Files.isDirectory(p) && Files.isDirectory(p.resolve("shaders"))) {
+                    out.add(name);
+                }
+            });
+        } catch (Throwable t) {
+            LOG.warn("[AsyncWarp][Iris] Failed scanning shaderpacks directory {}", dir, t);
+        }
+        out.sort(String.CASE_INSENSITIVE_ORDER);
+        return out;
+    }
+
+    /** Returns the raw configured shaderpack name (including .zip), or empty string if none. */
+    public static String getConfiguredShaderPackName() {
+        ensureProbed();
+        if (!irisPresent || mGetIrisConfig == null || mCfgGetShaderPackName == null) return "";
+        try {
+            Object cfg = mGetIrisConfig.invoke(null);
+            if (cfg == null) return "";
+            Object opt = mCfgGetShaderPackName.invoke(cfg);
+            if (opt instanceof Optional<?> o && o.isPresent() && o.get() != null) {
+                return o.get().toString().trim();
+            }
+            return "";
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** Returns whether shaders are currently enabled in IrisConfig. */
+    public static boolean areShadersConfiguredEnabled() {
+        ensureProbed();
+        if (!irisPresent || mGetIrisConfig == null || mCfgAreShadersEnabled == null) return false;
+        try {
+            Object cfg = mGetIrisConfig.invoke(null);
+            if (cfg == null) return false;
+            return Boolean.TRUE.equals(mCfgAreShadersEnabled.invoke(cfg));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Returns the last stored Iris shaderpack compilation/load error message, or empty string if clean. */
+    public static String getLastLoadError() {
+        ensureProbed();
+        if (!irisPresent || mGetStoredError == null) return "";
+        try {
+            Object opt = mGetStoredError.invoke(null);
+            if (opt instanceof Optional<?> o && o.isPresent() && o.get() != null) {
+                if (o.get() instanceof Throwable t) {
+                    return t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                }
+                return o.get().toString();
+            }
+            return "";
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * Switches Iris shader state & pack name, persists IrisConfig, and executes Iris.reload()
+     * on the calling thread (must be RenderThread).
+     * Returns true iff reload succeeded and (when enabled==true) no stored error occurred and a pack is active.
+     */
+    public static boolean applyShaderState(boolean enabled, String packName) {
+        ensureProbed();
+        if (!irisPresent || mGetIrisConfig == null || mReload == null
+                || mCfgSetShaderPackName == null || mCfgSetShadersEnabled == null || mCfgSave == null) {
+            return !enabled;
+        }
+        try {
+            Object cfg = mGetIrisConfig.invoke(null);
+            if (cfg == null) return false;
+            if (packName != null && !packName.isEmpty()) {
+                mCfgSetShaderPackName.invoke(cfg, packName);
+            }
+            mCfgSetShadersEnabled.invoke(cfg, enabled);
+            mCfgSave.invoke(cfg);
+            mReload.invoke(null);
+            if (!enabled) {
+                return true;
+            }
+            String err = getLastLoadError();
+            if (!err.isEmpty()) {
+                LOG.warn("[AsyncWarp][Iris] Shaderpack '{}' reported load error: {}", packName, err);
+                return false;
+            }
+            return isShaderPackInUse();
+        } catch (Throwable t) {
+            LOG.error("[AsyncWarp][Iris] Failed applying shader state enabled={}, pack='{}'", enabled, packName, t);
+            return false;
         }
     }
 

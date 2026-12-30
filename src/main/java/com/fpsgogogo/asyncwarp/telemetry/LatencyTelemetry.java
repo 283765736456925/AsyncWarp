@@ -192,9 +192,9 @@ public final class LatencyTelemetry {
         long glBytes = worldPx * 8L + winPx * 8L;
         // 5-slot zero-copy mailbox: each slot has worldColor(4B) + worldDepth(4-8B) + overlayColor(4B)
         long mailboxBytes = (long) slotCount * (worldPx * 10L + winPx * 4L);
-        // Vulkan swapchain + 6DoF intermediates (finalOut, curDepthMin, histDepthMin, warpColor, warpDepth, 7-lvl RGBA16F+R32F pyr ~1.33x)
+        // Vulkan swapchain + 6DoF intermediates (finalOut, worldSharpenIn, curDepthMin, histDepthMin, warpColor, warpDepth, 7-lvl RGBA16F+R32F pyr ~1.33x)
         long vkBytes = (long) swapImages * winPx * 4L
-                + winPx * (4L + 4L + 1L + 4L + 4L)
+                + winPx * (4L + 4L + 4L + 1L + 4L + 4L)
                 + (long) (winPx * 1.35 * (8.0 + 4.0));
         vramEstimateMb = (glBytes + mailboxBytes + vkBytes) / (1024.0 * 1024.0);
     }

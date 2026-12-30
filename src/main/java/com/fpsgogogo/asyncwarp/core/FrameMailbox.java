@@ -523,6 +523,11 @@ public final class FrameMailbox {
         rwLock.readLock().lock();
     }
 
+    /** Non-blocking variant of {@link #lockConsumerRead()}. Caller MUST pair true return with unlockConsumerRead(). */
+    public boolean tryLockConsumerRead() {
+        return rwLock.readLock().tryLock();
+    }
+
     public void unlockConsumerRead() {
         try {
             SlotSet set = this.activeSet;

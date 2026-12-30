@@ -45,7 +45,7 @@ public abstract class GlStateManagerMixin {
      */
     @Inject(method = "_glBindFramebuffer", at = @At("TAIL"))
     private static void asyncwarp$restoreOverscanViewportOnWorldBind(int target, int framebuffer, CallbackInfo ci) {
-        if (!AsyncWarpController.isOverscanWorldActive()) {
+        if (!AsyncWarpController.isOverscanWorldActive() || IrisCompat.isShadowPassActive()) {
             return;
         }
         if (target != GL30.GL_FRAMEBUFFER && target != GL30.GL_DRAW_FRAMEBUFFER) {
@@ -84,7 +84,7 @@ public abstract class GlStateManagerMixin {
     @Inject(method = "_viewport", at = @At("HEAD"), cancellable = true)
     private static void asyncwarp$expandNativeViewportOnOverscanWorld(
             int x, int y, int width, int height, CallbackInfo ci) {
-        if (!AsyncWarpController.isOverscanWorldActive()) {
+        if (!AsyncWarpController.isOverscanWorldActive() || IrisCompat.isShadowPassActive()) {
             return;
         }
         int worldW = AsyncWarpController.getActiveWorldW();

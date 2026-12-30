@@ -1,6 +1,8 @@
 package com.fpsgogogo.asyncwarp.win32;
 
 import org.lwjgl.system.JNI;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.windows.WinBase;
 
 /**
@@ -17,6 +19,7 @@ public final class Win32Util {
     private static final long FN_POST_QUIT_MESSAGE = USER32 != 0 ? WinBase.GetProcAddress(USER32, "PostQuitMessage") : 0L;
     private static final long FN_TIME_BEGIN_PERIOD = WINMM != 0 ? WinBase.GetProcAddress(WINMM, "timeBeginPeriod") : 0L;
     private static final long FN_TIME_END_PERIOD = WINMM != 0 ? WinBase.GetProcAddress(WINMM, "timeEndPeriod") : 0L;
+    private static final long FN_GET_CURSOR_POS = USER32 != 0 ? WinBase.GetProcAddress(USER32, "GetCursorPos") : 0L;
 
     public static final long HWND_MESSAGE = -3L;
     public static final int WM_INPUT = 0x00FF;
@@ -66,5 +69,20 @@ public final class Win32Util {
 
     public static long getProcessHInstance() {
         return WinBase.GetModuleHandle((String) null);
+    }
+
+    public static boolean getCursorPos(int[] outXY) {
+        if (FN_GET_CURSOR_POS == 0L || outXY == null || outXY.length < 2) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var pt = stack.mallocInt(2);
+            boolean ok = JNI.callPI(MemoryUtil.memAddress(pt), FN_GET_CURSOR_POS) != 0;
+            if (ok) {
+                outXY[0] = pt.get(0);
+                outXY[1] = pt.get(1);
+            }
+            return ok;
+        }
     }
 }
