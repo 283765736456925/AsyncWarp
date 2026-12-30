@@ -22,6 +22,7 @@ import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
@@ -102,6 +103,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     private boolean modalKeepAll = false;
     private int keepModalX, keepModalY, keepModalW, keepModalH;
     private List<FormattedCharSequence> keepModalBodyLines = List.of();
+    private int keepModalFirstLine;
     private Button keepModalBackBtn;
     private Button keepModalConfirmBtn;
 
@@ -438,6 +440,9 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             case MOTION_BLUR -> buildStepMotionBlurWidgets();
             case RESULT -> buildStep5Widgets();
         }
+        if (this.step == Step.SHADER_CONFLICTS && this.confirmingKeepConflicts) {
+            layoutKeepConflictsModal();
+        }
     }
 
     // =========================================================================
@@ -613,14 +618,15 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                     b -> setStep(Step.SELECT_SHADER)
             ).bounds(this.panelX + 10, footY, backW, 20).build());
 
-            this.addRenderableWidget(TintedButton.green(
-                    this.panelX + 10 + backW + gap, footY, contW, 20,
-                    Component.translatable("screen.asyncwarp.bench.conflict.clean_continue"),
-                    b -> {
-                        this.session.applyConflictSelection(true);
-                        setStep(Step.SR_PREVIEW);
-                    }
-            ));
+            int contX = this.panelX + 10 + backW + gap;
+            Component label = Component.translatable("screen.asyncwarp.bench.conflict.clean_continue");
+            Button.OnPress proceed = b -> {
+                this.session.applyConflictSelection(true);
+                setStep(Step.SR_PREVIEW);
+            };
+            this.addRenderableWidget(report == null
+                    ? Button.builder(label, proceed).bounds(contX, footY, contW, 20).build()
+                    : TintedButton.green(contX, footY, contW, 20, label, proceed));
             return;
         }
 
@@ -664,7 +670,9 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         ScanReport report = this.session.getConflictScanReport();
         int total = report != null ? report.activeConflicts().size() : 0;
         int checked = this.session.getCheckedActiveConflicts().size();
-        if (total > 0 && checked == total) {
+        if (checked == 0) {
+            this.conflictApplyBtn.setMessage(Component.translatable("screen.asyncwarp.bench.conflict.btn.keep_continue"));
+        } else if (checked == total) {
             this.conflictApplyBtn.setMessage(Component.translatable("screen.asyncwarp.bench.conflict.btn.close_all"));
         } else {
             this.conflictApplyBtn.setMessage(Component.translatable(
@@ -684,13 +692,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     }
 
     private void beginApplyConflicts(boolean keepAll) {
-        boolean needsReload = false;
-        boolean previouslyModified = !this.session.getAppliedClosedConflicts().isEmpty();
-        if (previouslyModified) {
-            needsReload = true;
-        } else if (!keepAll && !this.session.getCheckedActiveConflicts().isEmpty()) {
-            needsReload = true;
-        }
+        boolean needsReload = this.session.hasSelectedPackBackup()
+                || (!keepAll && !this.session.getCheckedActiveConflicts().isEmpty());
         if (!needsReload) {
             this.session.applyConflictSelection(keepAll);
             setStep(Step.SR_PREVIEW);
@@ -744,10 +747,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         }
         lines.addAll(this.font.split(Component.translatable("screen.asyncwarp.bench.conflict.modal.extra"), wrapW));
 
-        int maxBodyLines = Math.max(4, (this.height - 80) / 9);
-        if (lines.size() > maxBodyLines) {
-            lines = new ArrayList<>(lines.subList(0, maxBodyLines));
-        }
+        this.keepModalFirstLine = 0;
         this.keepModalBodyLines = lines;
         this.keepModalH = Math.min(this.height - 16, Math.max(106, 28 + this.keepModalBodyLines.size() * 9 + 34));
         this.keepModalX = (this.width - this.keepModalW) / 2;
@@ -1594,20 +1594,25 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             for (DetectedConflict dc : alreadyOff) {
                 offNames.add(Component.translatable(dc.category().nameKey).getString());
             }
-            final String cleanNote = offNames.isEmpty()
+            final boolean unavailable = report == null;
+            final String cleanNote = unavailable
+                    ? Component.translatable("screen.asyncwarp.bench.conflict.scan_hint").getString()
+                    : offNames.isEmpty()
                     ? Component.translatable("screen.asyncwarp.bench.conflict.clean_empty_hint").getString()
                     : Component.translatable("screen.asyncwarp.bench.conflict.clean_sub", String.join("、", offNames)).getString();
             final List<FormattedCharSequence> noteLines = this.font.split(Component.literal(cleanNote), boxW - 20);
 
             gg.drawManaged(() -> {
-                gg.fill(boxX, boxY, boxX + boxW, boxY + boxH, 0x7016381A);
-                gg.renderOutline(boxX, boxY, boxW, boxH, COL_GREEN);
+                int statusColor = unavailable ? COL_YELLOW : COL_GREEN;
+                gg.fill(boxX, boxY, boxX + boxW, boxY + boxH, unavailable ? 0x70382C16 : 0x7016381A);
+                gg.renderOutline(boxX, boxY, boxW, boxH, statusColor);
                 gg.drawCenteredString(this.font, title, this.panelX + this.panelW / 2, this.panelY + 10, COL_WHITE);
                 gg.drawString(this.font, this.font.plainSubstrByWidth(sub, this.panelW - 20),
                         this.panelX + 10, this.panelY + 22, COL_GRAY, true);
                 gg.drawCenteredString(this.font,
-                        Component.translatable("screen.asyncwarp.bench.conflict.clean_title"),
-                        boxX + boxW / 2, boxY + 18, COL_GREEN);
+                        Component.translatable(unavailable ? "screen.asyncwarp.bench.conflict.scan_failed"
+                                : "screen.asyncwarp.bench.conflict.clean_title"),
+                        boxX + boxW / 2, boxY + 18, statusColor);
                 int ny = boxY + 36;
                 for (FormattedCharSequence line : noteLines) {
                     if (ny + 9 > boxY + boxH - 6) break;
@@ -1621,7 +1626,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         }
 
         final String sub = Component.translatable(
-                "screen.asyncwarp.bench.conflict.subtitle", packLabel, active.size()).getString();
+                "screen.asyncwarp.bench.conflict.subtitle", active.size(), packLabel).getString();
 
         Screen.renderMenuBackgroundTexture(gg, INWORLD_MENU_LIST_BACKGROUND,
                 this.conflictListX, this.conflictListY, 0.0F, 0.0F, this.conflictListW, this.conflictListH);
@@ -1694,8 +1699,13 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                 String catName = Component.translatable(dc.category().nameKey).getString();
                 String curLbl = formatConflictValueLabel(dc, true);
                 String tgtLbl = formatConflictValueLabel(dc, false);
-                String line1 = cb + catName + " §7(" + dc.optionKey() + ": " + curLbl + "→" + tgtLbl + ")";
                 int line1MaxW = Math.max(40, (rx1 - rx0) - sevW - 12);
+                String values = checked ? curLbl + "→" + tgtLbl : curLbl;
+                String line1 = cb + catName + " §7(" + dc.optionKey() + ": " + values + ")";
+                if (this.font.width(line1) > line1MaxW) {
+                    // Keep the proposed change visible even if the pack uses a long option ID.
+                    line1 = cb + catName + " §7(" + values + ")";
+                }
                 gg.drawString(this.font, this.font.plainSubstrByWidth(line1, line1MaxW),
                         rx0 + 4, ry + 4, checked ? COL_WHITE : COL_GRAY, true);
                 gg.drawString(this.font, sevBadge, rx1 - sevW - 4, ry + 4, COL_WHITE, true);
@@ -1746,6 +1756,11 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         }
     }
 
+    private int keepModalMaxScroll() {
+        int visibleLines = Math.max(1, (this.keepModalH - 54) / 9);
+        return Math.max(0, this.keepModalBodyLines.size() - visibleLines);
+    }
+
     private void renderKeepConflictsModal(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
         gg.flush();
         gg.pose().pushPose();
@@ -1766,9 +1781,19 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                 this.keepModalX + this.keepModalW / 2, this.keepModalY + 10, COL_YELLOW);
 
         int textY = this.keepModalY + 25;
-        for (int i = 0; i < this.keepModalBodyLines.size(); i++) {
+        int maxScroll = keepModalMaxScroll();
+        int end = this.keepModalFirstLine + this.keepModalBodyLines.size() - maxScroll;
+        for (int i = this.keepModalFirstLine; i < end; i++) {
             gg.drawString(this.font, this.keepModalBodyLines.get(i),
-                    this.keepModalX + 12, textY + i * 9, COL_WHITE, true);
+                    this.keepModalX + 12, textY + (i - this.keepModalFirstLine) * 9, COL_WHITE, true);
+        }
+        if (maxScroll > 0) {
+            int x = this.keepModalX + this.keepModalW - 7;
+            int track = this.keepModalH - 54;
+            int thumb = Math.max(8, track * (end - this.keepModalFirstLine) / this.keepModalBodyLines.size());
+            int top = textY + (track - thumb) * this.keepModalFirstLine / maxScroll;
+            gg.fill(x, textY, x + 3, textY + track, COL_BORDER);
+            gg.fill(x, top, x + 3, top + thumb, COL_TEXT);
         }
 
         if (this.keepModalBackBtn != null) {
@@ -2199,7 +2224,10 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                     keptNames.add(Component.translatable(dc.category().nameKey).getString());
                 }
                 String cStr;
-                if (!closedNames.isEmpty() && keptNames.isEmpty()) {
+                if (this.session.getConflictScanReport() == null) {
+                    cStr = Component.translatable("screen.asyncwarp.bench.step5.conflicts_unavailable").getString();
+                    conflictSummaryCol = COL_YELLOW;
+                } else if (!closedNames.isEmpty() && keptNames.isEmpty()) {
                     cStr = Component.translatable("screen.asyncwarp.bench.step5.conflicts_closed",
                             String.join("、", closedNames)).getString();
                     conflictSummaryCol = COL_GREEN;
@@ -2360,7 +2388,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         int h = 10;
         String reason = Component.translatable(mode.summaryReasonKey, mode.summaryReasonArgs).getString();
         h += this.font.split(Component.literal(reason), w).size() * 9;
-        if (mode.cpuBound) h += 9;
+        if (mode.cpuBound) h += this.font.split(Component.translatable("screen.asyncwarp.bench.step5.cpu_bound"), w).size() * 9;
         if (mode.highVarianceWarning) h += 9;
         return h + 2;
     }
@@ -2391,8 +2419,10 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             y += 9;
         }
         if (mode.cpuBound) {
-            gg.drawString(this.font, Component.translatable("screen.asyncwarp.bench.step5.cpu_bound"), x, y, COL_AQUA, true);
-            y += 9;
+            for (FormattedCharSequence line : this.font.split(Component.translatable("screen.asyncwarp.bench.step5.cpu_bound"), w)) {
+                gg.drawString(this.font, line, x, y, COL_AQUA, true);
+                y += 9;
+            }
         }
         if (mode.highVarianceWarning) {
             gg.drawString(this.font, Component.translatable("screen.asyncwarp.bench.step5.high_var"), x, y, COL_YELLOW, true);
@@ -2616,7 +2646,11 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             return true;
         }
         if (this.step == Step.SHADER_CONFLICTS) {
-            if (this.confirmingKeepConflicts || this.conflictPendingApply) {
+            if (this.confirmingKeepConflicts) {
+                this.keepModalFirstLine = Mth.clamp(this.keepModalFirstLine - (int) Math.signum(scrollY), 0, keepModalMaxScroll());
+                return true;
+            }
+            if (this.conflictPendingApply) {
                 return true;
             }
             int max = getConflictMaxScroll();
@@ -2646,6 +2680,9 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         if (this.step == Step.SHADER_CONFLICTS && this.confirmingKeepConflicts) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
                 this.confirmingKeepConflicts = false;
+            } else if (keyCode == GLFW.GLFW_KEY_DOWN || keyCode == GLFW.GLFW_KEY_UP) {
+                int delta = keyCode == GLFW.GLFW_KEY_DOWN ? 1 : -1;
+                this.keepModalFirstLine = Mth.clamp(this.keepModalFirstLine + delta, 0, keepModalMaxScroll());
             }
             return true;
         }
@@ -2823,9 +2860,17 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         AsyncWarpController.get().setPreviewCameraState(PreviewCameraState.INACTIVE);
         AsyncWarpController.get().setPreviewZoom(1.0f);
         if (!this.exitingCleanly && this.minecraft != null) {
-            this.session.cancelAndRestore(this.minecraft);
+            restoreOnCancel();
         }
         super.removed();
+    }
+
+    private void restoreOnCancel() {
+        if (!this.session.cancelAndRestore(this.minecraft) && this.minecraft != null) {
+            this.minecraft.getToasts().addToast(SystemToast.multiline(this.minecraft,
+                    SystemToast.SystemToastId.PACK_LOAD_FAILURE, this.getTitle(),
+                    Component.translatable("screen.asyncwarp.bench.conflict.restore_failed")));
+        }
     }
 
     private void cancelAndClose() {
@@ -2833,7 +2878,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         restorePanPreviewPose();
         AsyncWarpController.get().setPreviewCameraState(PreviewCameraState.INACTIVE);
         AsyncWarpController.get().setPreviewZoom(1.0f);
-        this.session.cancelAndRestore(this.minecraft);
+        restoreOnCancel();
         if (this.minecraft != null) {
             this.minecraft.setScreen(this.parent);
         }

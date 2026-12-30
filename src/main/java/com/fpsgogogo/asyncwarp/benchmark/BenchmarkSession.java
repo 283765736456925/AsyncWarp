@@ -29,10 +29,10 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Non-blocking RenderThread state machine driving the 5-step AsyncWarp benchmark wizard.
+ * Non-blocking RenderThread state machine driving the AsyncWarp benchmark wizard.
  *
  * Guarantees:
- *  - Full snapshot & rollback of AsyncWarpConfig, CameraType, and Iris shader state on cancel/ESC
+ *  - Restore AsyncWarpConfig, CameraType and Iris on cancel/ESC and report rollback failures
  *  - Zero extra Iris reload before Pass 1 when user already previewed their chosen shaderpack
  *  - Renders notice frames before any blocking Iris.reload() call
  *  - Adaptive 2-stage sweep (Scale pruning -> Overscan 0/10/20/30/40/50% sweep with VRAM/OOM safety early-stop)
@@ -304,7 +304,7 @@ public final class BenchmarkSession {
     }
 
     /**
-     * Scans the currently active shaderpack for conflicting effects.
+     * A null report means inspection failed. An empty report means the scan succeeded.
      * Caches the baseline pre-modification scan per pack so navigating Back/Forth preserves checkboxes.
      */
     public ScanReport scanConflictsForSelectedPack(Minecraft mc) {
@@ -316,18 +316,20 @@ public final class BenchmarkSession {
                 ? mc.options.languageCode
                 : "en_us";
         IrisCompat.ShaderPackInspection inspection = IrisCompat.inspectActiveShaderPack(mcLang);
-        ScanReport report = inspection != null
-                ? ShaderConflictDetector.scan(inspection)
-                : ScanReport.empty(pack);
+        ScanReport report = inspection == null ? null : ShaderConflictDetector.scan(inspection);
         this.conflictScanReport = report;
         this.conflictScannedPackName = pack;
         this.conflictSelectedToClose.clear();
-        for (DetectedConflict dc : report.activeConflicts()) {
-            this.conflictSelectedToClose.put(dc.optionKey(), Boolean.TRUE);
-        }
         this.appliedClosedConflicts.clear();
         this.keptActiveConflicts.clear();
         this.conflictsStepCompleted = false;
+        if (report == null) {
+            LOG.warn("[AsyncWarp][Bench] Could not inspect shaderpack '{}'.", pack);
+            return null;
+        }
+        for (DetectedConflict dc : report.activeConflicts()) {
+            this.conflictSelectedToClose.put(dc.optionKey(), Boolean.TRUE);
+        }
         LOG.info("[AsyncWarp][Bench] Scanned shaderpack '{}' for conflicts: {} active, {} already off.",
                 pack, report.activeConflicts().size(), report.alreadyOffMatches().size());
         return report;
@@ -370,9 +372,13 @@ public final class BenchmarkSession {
         return out;
     }
 
+    public boolean hasSelectedPackBackup() {
+        return this.origPackConfigSnapshots.containsKey(this.selectedShaderPack);
+    }
+
     /**
      * Applies the user's shader conflict selection on RenderThread.
-     * Snapshots shaderpacks/<pack>.txt before any mutation so Cancel/Discard restores 100% cleanly.
+     * Back up shaderpacks/<pack>.txt before changing any options.
      * Returns empty string on success, or a localized/descriptive error message on failure (after rollback).
      */
     public String applyConflictSelection(boolean keepAll) {
@@ -389,7 +395,7 @@ public final class BenchmarkSession {
                 ? new ArrayList<>(this.conflictScanReport.activeConflicts())
                 : getUncheckedActiveConflicts();
 
-        boolean previouslyModified = !this.appliedClosedConflicts.isEmpty();
+        boolean previouslyModified = hasSelectedPackBackup();
         if (toClose.isEmpty() && !previouslyModified) {
             // Zero Iris reload when nothing needs to be turned off and we hadn't modified this pack yet.
             this.appliedClosedConflicts.clear();
@@ -401,34 +407,35 @@ public final class BenchmarkSession {
 
         IrisCompat.ShaderPackConfigSnapshot snap = this.origPackConfigSnapshots.computeIfAbsent(
                 pack, IrisCompat::snapshotShaderPackConfig);
+        if (snap == null) {
+            return tr("screen.asyncwarp.bench.conflict.backup_failed");
+        }
 
         Map<String, String> overrides = new LinkedHashMap<>();
         for (DetectedConflict dc : toClose) {
             overrides.put(dc.optionKey(), dc.targetOffValue());
         }
 
-        boolean ok;
-        if (previouslyModified) {
-            IrisCompat.restoreShaderPackConfigFileOnly(snap);
-            if (overrides.isEmpty()) {
-                ok = IrisCompat.applyShaderState(true, pack);
-            } else {
-                ok = IrisCompat.applyShaderPackOptions(overrides);
-            }
-        } else {
-            ok = IrisCompat.applyShaderPackOptions(overrides);
+        if (previouslyModified && !IrisCompat.restoreShaderPackConfigFileOnly(snap)) {
+            this.conflictsStepCompleted = false;
+            return tr("screen.asyncwarp.bench.conflict.restore_failed");
         }
-
+        boolean ok = overrides.isEmpty()
+                ? IrisCompat.applyShaderState(true, pack)
+                : IrisCompat.applyShaderPackOptions(overrides);
         if (!ok) {
-            String err = IrisCompat.getLastLoadError();
-            IrisCompat.restoreShaderPackConfigAndReload(snap, true, pack);
+            boolean restored = IrisCompat.restoreShaderPackConfigAndReload(snap, true, pack);
+            // Retain the backup on failure so retrying or cancelling can still restore it.
+            if (restored) this.origPackConfigSnapshots.remove(pack);
             this.appliedClosedConflicts.clear();
             this.keptActiveConflicts.clear();
             this.keptActiveConflicts.addAll(this.conflictScanReport.activeConflicts());
             this.conflictsStepCompleted = false;
-            return err.isEmpty() ? tr("screen.asyncwarp.bench.conflict.apply_failed") : err;
+            return tr(restored ? "screen.asyncwarp.bench.conflict.apply_failed"
+                    : "screen.asyncwarp.bench.conflict.apply_restore_failed");
         }
 
+        if (overrides.isEmpty()) this.origPackConfigSnapshots.remove(pack);
         this.appliedClosedConflicts.clear();
         this.appliedClosedConflicts.addAll(toClose);
         this.keptActiveConflicts.clear();
@@ -845,14 +852,17 @@ public final class BenchmarkSession {
         PendingIrisAction action = this.pendingIrisAction;
         this.pendingIrisAction = PendingIrisAction.NONE;
 
-        if (action == PendingIrisAction.START_NO_SHADER_PASS) {
-            IrisCompat.applyShaderState(false, null);
-            beginChunkSettle(false);
-        } else if (action == PendingIrisAction.TRANSITION_TO_NO_SHADER_PASS) {
-            IrisCompat.applyShaderState(false, null);
+        if (action == PendingIrisAction.START_NO_SHADER_PASS || action == PendingIrisAction.TRANSITION_TO_NO_SHADER_PASS) {
+            if (!IrisCompat.applyShaderState(false, null)) {
+                failBenchmark(tr("screen.asyncwarp.bench.err.shader_switch"));
+                return;
+            }
             beginChunkSettle(false);
         } else if (action == PendingIrisAction.RESTORE_CHOSEN_SHADER_FINISH) {
-            IrisCompat.applyShaderState(true, this.selectedShaderPack);
+            if (!IrisCompat.applyShaderState(true, this.selectedShaderPack)) {
+                failBenchmark(tr("screen.asyncwarp.bench.err.shader_restore"));
+                return;
+            }
             completeBenchmark();
         } else {
             boolean ok = IrisCompat.applyShaderState(true, this.selectedShaderPack);
@@ -1199,10 +1209,10 @@ public final class BenchmarkSession {
     }
 
     /**
-     * Cancels the wizard and rolls back config, camera type, and Iris shader state cleanly.
+     * Cancels the wizard. Returns false if an Iris configuration or shader reload failed.
      */
-    public void cancelAndRestore(Minecraft mc) {
-        if (this.finalized) return;
+    public boolean cancelAndRestore(Minecraft mc) {
+        if (this.finalized) return true;
         this.finalized = true;
         cleanupHooks();
 
@@ -1228,29 +1238,25 @@ public final class BenchmarkSession {
 
         LatencyTelemetry.get().setOverscanAutoDowngraded(false, "");
 
-        // Restore any modified shaderpack .txt snapshots and Iris shader state cleanly
+        // Attempt every backup even if one pack cannot be restored.
+        boolean restored = true;
+        for (IrisCompat.ShaderPackConfigSnapshot snap : this.origPackConfigSnapshots.values()) {
+            restored &= IrisCompat.restoreShaderPackConfigFileOnly(snap);
+        }
         if (IrisCompat.isIrisLoaded()) {
-            boolean restoredAnySnapshot = false;
-            if (!this.origPackConfigSnapshots.isEmpty()) {
-                for (IrisCompat.ShaderPackConfigSnapshot snap : this.origPackConfigSnapshots.values()) {
-                    IrisCompat.restoreShaderPackConfigFileOnly(snap);
-                }
-                restoredAnySnapshot = true;
-            }
             boolean curEnabled = IrisCompat.isShaderPackInUse() || IrisCompat.areShadersConfiguredEnabled();
             String curPack = IrisCompat.getConfiguredShaderPackName();
             boolean origPackModified = this.origShadersEnabled
                     && this.origPackConfigSnapshots.containsKey(this.origShaderPackName);
             if (curEnabled != this.origShadersEnabled
-                    || (this.origShadersEnabled && !curPack.equals(this.origShaderPackName))
+                    || (!this.origShaderPackName.isEmpty() && !curPack.equals(this.origShaderPackName))
+                    || (this.origShadersEnabled && !IrisCompat.isShaderPackInUse())
                     || origPackModified) {
-                IrisCompat.applyShaderState(this.origShadersEnabled, this.origShaderPackName);
-            } else if (restoredAnySnapshot) {
-                LOG.info("[AsyncWarp][Bench] Restored {} modified shaderpack .txt snapshot(s).",
-                        this.origPackConfigSnapshots.size());
+                restored &= IrisCompat.applyShaderState(this.origShadersEnabled, this.origShaderPackName);
             }
         }
         restoreCameraType(mc);
+        return restored;
     }
 
     private void cleanupHooks() {

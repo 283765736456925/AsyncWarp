@@ -990,13 +990,18 @@ public final class AsyncWarpSettingsScreen extends Screen {
 
         // 8. Transient release-to-apply badge (only shown while dragging heavy sliders)
         if (hasPendingHeavyCommit()) {
+            gg.flush();
+            gg.pose().pushPose();
+            gg.pose().translate(0.0F, 0.0F, 100.0F);
             Component pendingLabel = Component.translatable("screen.asyncwarp.status.release_to_apply");
             int badgeW = this.font.width(pendingLabel) + 8;
             int badgeX = this.panelX + this.panelW - badgeW - 8;
             int badgeY = this.contentBottom - 13;
-            gg.fill(badgeX, badgeY, badgeX + badgeW, badgeY + 11, 0xC0000000);
+            gg.fill(badgeX, badgeY, badgeX + badgeW, badgeY + 11, 0xE8121212);
             gg.renderOutline(badgeX, badgeY, badgeW, 11, COL_INSET_BORDER);
             gg.drawString(this.font, pendingLabel, badgeX + 4, badgeY + 2, COL_YELLOW, true);
+            gg.flush();
+            gg.pose().popPose();
         }
 
         // 9. Footer description box
@@ -1059,23 +1064,41 @@ public final class AsyncWarpSettingsScreen extends Screen {
     }
 
     private void renderConfirmModal(GuiGraphics gg, ResourceLocation menuTex, int mouseX, int mouseY, float partialTick) {
-        gg.fill(0, 0, this.width, this.height, 0x88000000);
+        // Flush deferred background text/fills before drawing the modal veil & box on top
+        gg.flush();
+        gg.pose().pushPose();
+        gg.pose().translate(0.0F, 0.0F, 300.0F);
 
+        gg.fill(0, 0, this.width, this.height, 0xB8000000);
+        gg.flush();
+
+        gg.pose().translate(0.0F, 0.0F, 10.0F);
+        gg.fill(this.modalX, this.modalY, this.modalX + this.modalW, this.modalY + this.modalH, 0xF4121212);
+        gg.flush();
         Screen.renderMenuBackgroundTexture(gg, menuTex, this.modalX, this.modalY, 0.0F, 0.0F, this.modalW, this.modalH);
-        gg.fill(this.modalX, this.modalY, this.modalX + this.modalW, this.modalY + this.modalH, 0x40000000);
+        gg.fill(this.modalX, this.modalY, this.modalX + this.modalW, this.modalY + this.modalH, 0x60000000);
         gg.renderOutline(this.modalX - 1, this.modalY - 1, this.modalW + 2, this.modalH + 2, COL_OUTER_SHADOW);
         gg.renderOutline(this.modalX, this.modalY, this.modalW, this.modalH, COL_BORDER);
+        gg.flush();
 
+        gg.pose().translate(0.0F, 0.0F, 10.0F);
         Component modalTitle = Component.translatable("screen.asyncwarp.confirm.title");
         gg.drawCenteredString(this.font, modalTitle, this.modalX + this.modalW / 2, this.modalY + 10, COL_YELLOW);
 
         int textY = this.modalY + 26;
         for (int i = 0; i < this.modalBodyLines.size(); i++) {
-            gg.drawString(this.font, this.modalBodyLines.get(i), this.modalX + 12, textY + i * 10, COL_TEXT, true);
+            gg.drawString(this.font, this.modalBodyLines.get(i), this.modalX + 12, textY + i * 10, COL_WHITE, true);
         }
 
-        this.confirmEnterBtn.render(gg, mouseX, mouseY, partialTick);
-        this.confirmCancelBtn.render(gg, mouseX, mouseY, partialTick);
+        if (this.confirmEnterBtn != null) {
+            this.confirmEnterBtn.render(gg, mouseX, mouseY, partialTick);
+        }
+        if (this.confirmCancelBtn != null) {
+            this.confirmCancelBtn.render(gg, mouseX, mouseY, partialTick);
+        }
+
+        gg.flush();
+        gg.pose().popPose();
     }
 
     // =========================================================================

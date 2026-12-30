@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -520,7 +521,9 @@ public final class IrisCompat {
 
             List<ShaderOptionEntry> entries = new ArrayList<>();
             Map<String, Object> boolMap = (Map<String, Object>) mOptSetGetBooleans.invoke(optSet);
-            if (boolMap != null) {
+            Map<String, Object> strMap = (Map<String, Object>) mOptSetGetStrings.invoke(optSet);
+            if (boolMap == null || strMap == null) return null;
+            if (!boolMap.isEmpty()) {
                 for (Map.Entry<String, Object> e : boolMap.entrySet()) {
                     String key = e.getKey();
                     Object merged = e.getValue();
@@ -537,8 +540,7 @@ public final class IrisCompat {
                 }
             }
 
-            Map<String, Object> strMap = (Map<String, Object>) mOptSetGetStrings.invoke(optSet);
-            if (strMap != null) {
+            if (!strMap.isEmpty()) {
                 for (Map.Entry<String, Object> e : strMap.entrySet()) {
                     String key = e.getKey();
                     Object merged = e.getValue();
@@ -665,20 +667,20 @@ public final class IrisCompat {
         }
     }
 
-    /** Captures the exact raw bytes (or non-existence) of shaderpacks/<rawPackName>.txt before mutation. */
+    /** Returns null on backup failure. Only a confirmed missing file may be deleted on rollback. */
     public static ShaderPackConfigSnapshot snapshotShaderPackConfig(String rawPackName) {
         Path path = getShaderPackConfigPath(rawPackName);
-        if (path == null) {
-            return new ShaderPackConfigSnapshot(rawPackName != null ? rawPackName : "", false, null);
-        }
+        if (path == null) return null;
         try {
-            if (Files.isRegularFile(path)) {
-                return new ShaderPackConfigSnapshot(rawPackName, true, Files.readAllBytes(path));
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+                return new ShaderPackConfigSnapshot(rawPackName, false, null);
             }
+            if (!Files.isRegularFile(path)) return null;
+            return new ShaderPackConfigSnapshot(rawPackName, true, Files.readAllBytes(path));
         } catch (Throwable t) {
             LOG.warn("[AsyncWarp][Iris] Failed snapshotting shaderpack config {}", path, t);
+            return null;
         }
-        return new ShaderPackConfigSnapshot(rawPackName, false, null);
     }
 
     private static void clearOptionQueueSafe() {
@@ -701,7 +703,8 @@ public final class IrisCompat {
             return false;
         }
         try {
-            if (snapshot.existed() && snapshot.bytes() != null) {
+            if (snapshot.existed()) {
+                if (snapshot.bytes() == null) return false;
                 Path parent = path.getParent();
                 if (parent != null) {
                     Files.createDirectories(parent);
@@ -771,7 +774,7 @@ public final class IrisCompat {
         ensureProbed();
         if (!irisPresent || mGetIrisConfig == null || mReload == null
                 || mCfgSetShaderPackName == null || mCfgSetShadersEnabled == null || mCfgSave == null) {
-            return !enabled;
+            return !enabled && !isShaderPackInUse() && !areShadersConfiguredEnabled();
         }
         try {
             Object cfg = mGetIrisConfig.invoke(null);
@@ -783,7 +786,7 @@ public final class IrisCompat {
             mCfgSave.invoke(cfg);
             mReload.invoke(null);
             if (!enabled) {
-                return true;
+                return !isShaderPackInUse() && !areShadersConfiguredEnabled();
             }
             String err = getLastLoadError();
             if (!err.isEmpty()) {
