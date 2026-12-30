@@ -1,5 +1,6 @@
 package com.fpsgogogo.asyncwarp.core;
 
+import com.fpsgogogo.asyncwarp.input.MovementInputProbe;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -39,6 +40,8 @@ public final class CameraTrajectoryTracker {
         // Collision-clamped next-tick vertical displacement for smooth airborne overdue continuation
         // (strictly 0.0 while onGround so stairs/slabs/landings never overshoot or dip below floor)
         public final double nextDy;
+        // Signed collision-checked max vertical overdue displacement (0.0 while onGround)
+        public final double maxOverDy;
 
         // C0 seam-error decay state (absorbs tick-boundary acceleration / velocity mismatch smoothly)
         public final double seamErrX;
@@ -46,6 +49,10 @@ public final class CameraTrajectoryTracker {
         public final double seamErrZ;
         public final long seamStartNanos;
         public final boolean hasSeamErr;
+        public final double seamTauNs;
+        public final long seamCutoffNs;
+        public final boolean flying;
+        public final double tickSpeedBlocks;
 
         // View bobbing state matching Player walkDist/bob fields for 165Hz bobView interpolation
         public final boolean bobViewEnabled;
@@ -75,8 +82,9 @@ public final class CameraTrajectoryTracker {
                 double currX, double currY, double currZ
         ) {
             this(valid, frozen, continuityEpoch, tickOriginNanos, tickPeriodNanos,
-                    prevX, prevY, prevZ, currX, currY, currZ, 0.0,
-                    0.0, 0.0, 0.0, 0L, false,
+                    prevX, prevY, prevZ, currX, currY, currZ, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0L, false, SEAM_TAU_NS_MIN, SEAM_CUTOFF_NS_DEFAULT,
+                    false, Math.sqrt(sq(currX - prevX) + sq(currY - prevY) + sq(currZ - prevZ)),
                     false, 0.0f, 0.0f, 0.0f, 0.0f,
                     false, 1.0f, 1.0f, 1.0f,
                     0.0, 0.0, 0.0);
@@ -101,6 +109,41 @@ public final class CameraTrajectoryTracker {
                 float fovOld, float fovCurr, float fovNext,
                 double offX, double offY, double offZ
         ) {
+            this(valid, frozen, continuityEpoch, tickOriginNanos, tickPeriodNanos,
+                    prevX, prevY, prevZ, currX, currY, currZ,
+                    nextDy, nextDy,
+                    seamErrX, seamErrY, seamErrZ, seamStartNanos, hasSeamErr,
+                    SEAM_TAU_NS_MIN, SEAM_CUTOFF_NS_DEFAULT,
+                    false, Math.sqrt(sq(currX - prevX) + sq(currY - prevY) + sq(currZ - prevZ)),
+                    bobViewEnabled, walkDistO, walkDist, oBob, bob,
+                    hasFov, fovOld, fovCurr, fovNext,
+                    offX, offY, offZ);
+        }
+
+        public Snapshot(
+                boolean valid,
+                boolean frozen,
+                long continuityEpoch,
+                long tickOriginNanos,
+                double tickPeriodNanos,
+                double prevX, double prevY, double prevZ,
+                double currX, double currY, double currZ,
+                double nextDy,
+                double maxOverDy,
+                double seamErrX, double seamErrY, double seamErrZ,
+                long seamStartNanos,
+                boolean hasSeamErr,
+                double seamTauNs,
+                long seamCutoffNs,
+                boolean flying,
+                double tickSpeedBlocks,
+                boolean bobViewEnabled,
+                float walkDistO, float walkDist,
+                float oBob, float bob,
+                boolean hasFov,
+                float fovOld, float fovCurr, float fovNext,
+                double offX, double offY, double offZ
+        ) {
             this.valid = valid;
             this.frozen = frozen;
             this.continuityEpoch = continuityEpoch;
@@ -113,11 +156,16 @@ public final class CameraTrajectoryTracker {
             this.currY = currY;
             this.currZ = currZ;
             this.nextDy = nextDy;
+            this.maxOverDy = maxOverDy;
             this.seamErrX = seamErrX;
             this.seamErrY = seamErrY;
             this.seamErrZ = seamErrZ;
             this.seamStartNanos = seamStartNanos;
             this.hasSeamErr = hasSeamErr;
+            this.seamTauNs = seamTauNs;
+            this.seamCutoffNs = seamCutoffNs;
+            this.flying = flying;
+            this.tickSpeedBlocks = tickSpeedBlocks;
             this.bobViewEnabled = bobViewEnabled;
             this.walkDistO = walkDistO;
             this.walkDist = walkDist;
@@ -160,30 +208,99 @@ public final class CameraTrajectoryTracker {
             return Math.max(0.0, Math.min(1.0, raw));
         }
 
-        static double computeEffectiveAlphaFromRaw(double raw) {
+        static double evalHeldCurve(double raw, double lin, double cap) {
             if (raw <= 0.0) {
                 return 0.0;
             }
-            if (raw <= 1.45) {
+            if (raw <= lin) {
                 return raw;
             }
-            return 1.45 + 0.25 * (1.0 - Math.exp(-(raw - 1.45) / 0.25));
+            double span = cap - lin;
+            return lin + span * (1.0 - Math.exp(-(raw - lin) / span));
         }
 
-        static double evalVertical(double prevY, double currY, double nextDy, double raw, double alphaXZ) {
+        static double evalHeldCurveDeriv(double raw, double lin, double cap) {
+            if (raw <= 0.0) {
+                return 0.0;
+            }
+            if (raw <= lin) {
+                return 1.0;
+            }
+            double span = cap - lin;
+            return Math.exp(-(raw - lin) / span);
+        }
+
+        public static double computeEffectiveAlphaFromRaw(
+                double raw,
+                boolean flying,
+                boolean probeActive,
+                boolean moveKeyHeld,
+                double releaseRaw
+        ) {
+            if (raw <= 0.0) {
+                return 0.0;
+            }
+            if (raw <= 1.0) {
+                return raw;
+            }
+            if (!probeActive) {
+                return evalHeldCurve(raw, LEGACY_LIN, LEGACY_CAP);
+            }
+            double lin = flying ? FLY_HELD_LIN : GROUND_HELD_LIN;
+            double cap = flying ? FLY_HELD_CAP : GROUND_HELD_CAP;
+            if (moveKeyHeld && !(releaseRaw > 1.0)) {
+                return evalHeldCurve(raw, lin, cap);
+            }
+            double r0 = Math.max(1.0, releaseRaw > 1.0 ? releaseRaw : 1.0);
+            if (raw <= r0) {
+                return evalHeldCurve(raw, lin, cap);
+            }
+            double a0 = evalHeldCurve(r0, lin, cap);
+            double v0 = evalHeldCurveDeriv(r0, lin, cap);
+            double tauDecay = flying ? FLY_RELEASE_TAU : GROUND_RELEASE_TAU;
+            double maxExtra = Math.max(0.0, Math.min(v0 * tauDecay, cap - a0));
+            if (maxExtra <= 1e-6) {
+                return a0;
+            }
+            double effTau = maxExtra / Math.max(v0, 1e-6);
+            return a0 + maxExtra * (1.0 - Math.exp(-(raw - r0) / effTau));
+        }
+
+        static double computeEffectiveAlphaFromRaw(double raw) {
+            return evalHeldCurve(raw, LEGACY_LIN, LEGACY_CAP);
+        }
+
+        static double evalVertical(double prevY, double currY, double nextDy, double maxOverDy, double raw, double alphaXZ) {
             if (raw <= 1.0) {
                 double alphaY = Math.max(0.0, raw);
                 return prevY + (currY - prevY) * alphaY;
             }
             // When onGround (stairs/slabs/landings), nextDy == 0.0 -> strictly clamped to currY.
             // When airborne (jumping/falling), smoothly continues along MC's collision-clamped next-tick vy
-            // so VBlank lead / overdue ticks never cause 20Hz vertical freezes or tick-boundary snaps.
+            // capped by collision-checked maxOverDy so VBlank lead / overdue ticks never cause freezes or clips.
             double alphaOver = Math.max(0.0, alphaXZ - 1.0);
-            return currY + nextDy * alphaOver;
+            double dy = nextDy * alphaOver;
+            if (nextDy >= 0.0) {
+                dy = Math.min(dy, Math.max(0.0, maxOverDy));
+            } else {
+                dy = Math.max(dy, Math.min(0.0, maxOverDy));
+            }
+            return currY + dy;
         }
 
         /** Evaluates live interpolated camera world position at timestamp `sampleNanos` (zero allocation). */
         public void samplePosition(long sampleNanos, double[] outXyz) {
+            samplePosition(sampleNanos, false, false, 0L, outXyz);
+        }
+
+        /** Evaluates live interpolated camera world position using real-time movement key probe state (zero allocation). */
+        public void samplePosition(
+                long sampleNanos,
+                boolean probeActive,
+                boolean moveKeyHeld,
+                long lastMoveReleaseNanos,
+                double[] outXyz
+        ) {
             if (!valid) {
                 outXyz[0] = 0.0;
                 outXyz[1] = 0.0;
@@ -197,15 +314,18 @@ public final class CameraTrajectoryTracker {
                 return;
             }
             double raw = (sampleNanos - tickOriginNanos) / tickPeriodNanos;
-            double alphaXZ = computeEffectiveAlphaFromRaw(raw);
+            double releaseRaw = (probeActive && lastMoveReleaseNanos > 0L)
+                    ? ((lastMoveReleaseNanos - tickOriginNanos) / tickPeriodNanos)
+                    : Double.NEGATIVE_INFINITY;
+            double alphaXZ = computeEffectiveAlphaFromRaw(raw, flying, probeActive, moveKeyHeld, releaseRaw);
             double x = prevX + (currX - prevX) * alphaXZ;
-            double y = evalVertical(prevY, currY, nextDy, raw, alphaXZ);
+            double y = evalVertical(prevY, currY, nextDy, maxOverDy, raw, alphaXZ);
             double z = prevZ + (currZ - prevZ) * alphaXZ;
 
             if (hasSeamErr) {
                 long dt = sampleNanos - seamStartNanos;
-                if (dt < SEAM_CUTOFF_NS) {
-                    double decay = (dt <= 0L) ? 1.0 : Math.exp(-(double) dt / SEAM_TAU_NS);
+                if (dt < seamCutoffNs) {
+                    double decay = (dt <= 0L) ? 1.0 : Math.exp(-(double) dt / seamTauNs);
                     x += seamErrX * decay;
                     y += seamErrY * decay;
                     z += seamErrZ * decay;
@@ -288,12 +408,59 @@ public final class CameraTrajectoryTracker {
     }
 
     private static final double TELEPORT_JUMP_SQ = 16.0; // > 4 blocks in 1 tick => discontinuity
-    private static final double SEAM_MAX_ERR_SQ = 0.64;  // ignore seam smoothing if > 0.8 blocks
-    private static final double SEAM_TAU_NS = 14_000_000.0;
-    private static final long SEAM_CUTOFF_NS = 120_000_000L;
+    private static final double SEAM_MIN_ERR = 0.8;
+    private static final double SEAM_MAX_ERR_CAP = 3.5;
+    private static final double SEAM_TAU_NS_MIN = 14_000_000.0;
+    private static final double SEAM_TAU_NS_MAX = 26_000_000.0;
+    private static final long SEAM_CUTOFF_NS_DEFAULT = 120_000_000L;
     private static final long PLL_RELOCK_NS = 8_000_000L;
 
+    private static final double LEGACY_LIN = 1.45;
+    private static final double LEGACY_CAP = 1.70;
+    private static final double GROUND_HELD_LIN = 1.55;
+    private static final double GROUND_HELD_CAP = 1.95;
+    private static final double FLY_HELD_LIN = 1.90;
+    private static final double FLY_HELD_CAP = 2.70;
+    private static final double GROUND_RELEASE_TAU = 0.22;
+    private static final double FLY_RELEASE_TAU = 0.45;
+
+    public static double computeDynamicSeamMaxDist(double speedRefBlocksPerTick) {
+        return Math.min(SEAM_MAX_ERR_CAP, Math.max(SEAM_MIN_ERR, speedRefBlocksPerTick * 2.0));
+    }
+
+    public static double computeAdaptiveSeamTauNs(double errDist) {
+        double t = Math.max(0.0, Math.min(1.0, (errDist - 0.35) / 2.0));
+        return SEAM_TAU_NS_MIN + t * (SEAM_TAU_NS_MAX - SEAM_TAU_NS_MIN);
+    }
+
+    public static long computeNextFilteredOrigin(
+            boolean hasFilteredOrigin,
+            long prevFilteredOriginNs,
+            double prevPeriodNs,
+            double periodNs,
+            long nowNs,
+            int remainingTicksAfterThis,
+            boolean frozen,
+            boolean discontinuity
+    ) {
+        long stepNs = Math.round(periodNs);
+        long remOffsetNs = Math.max(0, remainingTicksAfterThis) * stepNs;
+        if (!hasFilteredOrigin || Math.abs(periodNs - prevPeriodNs) > 100_000.0 || frozen || discontinuity) {
+            return nowNs - remOffsetNs;
+        }
+        long nextOrigin = prevFilteredOriginNs + stepNs;
+        long projectedFinalOrigin = nextOrigin + remOffsetNs;
+        if (Math.abs(projectedFinalOrigin - nowNs) > Math.round(periodNs * 1.5)) {
+            nextOrigin = nowNs - remOffsetNs;
+        }
+        if (nextOrigin > nowNs) {
+            nextOrigin = nowNs;
+        }
+        return nextOrigin;
+    }
+
     private volatile Snapshot latest = new Snapshot(false, true, 0L, 0L, 50_000_000.0, 0, 0, 0, 0, 0, 0);
+    private volatile MovementInputProbe movementProbe = null;
 
     private long epoch = 1L;
     private ClientLevel lastLevel = null;
@@ -302,6 +469,7 @@ public final class CameraTrajectoryTracker {
     private double lastCurrX = 0.0;
     private double lastCurrY = 0.0;
     private double lastCurrZ = 0.0;
+    private double lastTickSpeedBlocks = 0.0;
     private boolean hasLastPos = false;
 
     // PLL-filtered tick origin clock
@@ -311,6 +479,7 @@ public final class CameraTrajectoryTracker {
     private long pendingAdvanceNs = 0L;
     private long prevAdvanceMs = Long.MIN_VALUE;
     private boolean pendingAdvanceFresh = false;
+    private int pendingTicksRemaining = 0;
 
     // Mod-injected camera offset relative to entity eye position (preserved without touching tick clock!)
     private double camOffsetX = 0.0;
@@ -343,10 +512,15 @@ public final class CameraTrajectoryTracker {
         this.hasTrackedFov = true;
     }
 
+    public void setMovementProbe(MovementInputProbe probe) {
+        this.movementProbe = probe;
+    }
+
     public void bumpContinuityEpoch() {
         epoch++;
         hasLastPos = false;
         hasFilteredOrigin = false;
+        lastTickSpeedBlocks = 0.0;
         camOffsetX = 0.0;
         camOffsetY = 0.0;
         camOffsetZ = 0.0;
@@ -360,6 +534,7 @@ public final class CameraTrajectoryTracker {
         this.pendingAdvanceNs = nowNanos;
         this.pendingAdvanceFresh = (timeMs != this.prevAdvanceMs || ticks > 0);
         this.prevAdvanceMs = timeMs;
+        this.pendingTicksRemaining = Math.max(0, Math.min(10, ticks));
     }
 
     /** Called once per client tick inside ClientTickEvent.Post. */
@@ -388,7 +563,10 @@ public final class CameraTrajectoryTracker {
             eyeHeight = eyeHeight + (entity.getEyeHeight() - eyeHeight) * 0.5f;
         }
 
-        publishTickSnapshot(mc, level, entity, System.nanoTime(), switched);
+        if (this.pendingTicksRemaining > 0) {
+            this.pendingTicksRemaining--;
+        }
+        publishTickSnapshot(mc, level, entity, System.nanoTime(), switched, this.pendingTicksRemaining);
     }
 
     /**
@@ -417,8 +595,12 @@ public final class CameraTrajectoryTracker {
 
         if (!stateChanged && !pendingAdvanceFresh) {
             // Zero-allocation fast exit during skipped loops
+            this.pendingTicksRemaining = 0;
             return;
         }
+
+        long nowNs = System.nanoTime();
+        this.pendingTicksRemaining = 0;
 
         if (detached != lastWasDetached) {
             lastWasDetached = detached;
@@ -447,7 +629,7 @@ public final class CameraTrajectoryTracker {
             lastPeriodNs = periodNs;
             pendingAdvanceFresh = false;
         } else if (!hasFilteredOrigin) {
-            filteredOriginNanos = System.nanoTime() - Math.round(residual * periodNs);
+            filteredOriginNanos = nowNs - Math.round(residual * periodNs);
             hasFilteredOrigin = true;
             lastPeriodNs = periodNs;
         }
@@ -459,8 +641,11 @@ public final class CameraTrajectoryTracker {
         double cy = entity.getY() + eyeHeight + camOffsetY;
         double cz = entity.getZ() + camOffsetZ;
 
+        boolean flying = (entity instanceof Player pl) && (pl.getAbilities().flying || pl.isFallFlying());
         double stepSq = sq(cx - px) + sq(cy - py) + sq(cz - pz);
-        if (stepSq > TELEPORT_JUMP_SQ) {
+        boolean teleported = stepSq > TELEPORT_JUMP_SQ;
+        double tickSpeed = teleported ? 0.0 : Math.sqrt(stepSq);
+        if (teleported) {
             px = cx;
             py = cy;
             pz = cz;
@@ -475,17 +660,69 @@ public final class CameraTrajectoryTracker {
             b = pl.bob;
         }
 
-        // Preserve any active seam-error decay and airborne vertical continuation from the last tick
-        boolean keepSeam = cur.hasSeamErr && cur.continuityEpoch == epoch && !frozen;
+        boolean originShifted = cur.valid && Math.abs(filteredOriginNanos - cur.tickOriginNanos) > 1_000_000L;
+        boolean basePosShifted = cur.valid && (
+                sq(px - cur.prevX) + sq(py - cur.prevY) + sq(pz - cur.prevZ)
+                        + sq(cx - cur.currX) + sq(cy - cur.currY) + sq(cz - cur.currZ)) > 1e-8;
+
         double nextDy = (!frozen && cur.continuityEpoch == epoch && !entity.onGround()) ? cur.nextDy : 0.0;
+        double maxOverDy = (!frozen && cur.continuityEpoch == epoch && !entity.onGround()) ? cur.maxOverDy : 0.0;
+
+        boolean keepSeam = cur.hasSeamErr && cur.continuityEpoch == epoch && !frozen;
+        double errX = keepSeam ? cur.seamErrX : 0.0;
+        double errY = keepSeam ? cur.seamErrY : 0.0;
+        double errZ = keepSeam ? cur.seamErrZ : 0.0;
+        long seamStartNs = keepSeam ? cur.seamStartNanos : 0L;
+        boolean hasSeam = keepSeam;
+        double seamTauNs = keepSeam ? cur.seamTauNs : SEAM_TAU_NS_MIN;
+        long seamCutoffNs = keepSeam ? cur.seamCutoffNs : SEAM_CUTOFF_NS_DEFAULT;
+
+        if (!frozen && !teleported && cur.valid && !cur.frozen && cur.continuityEpoch == epoch
+                && (originShifted || basePosShifted)) {
+            MovementInputProbe probe = this.movementProbe;
+            boolean probeActive = probe != null && probe.hasPolled();
+            boolean moveKeyHeld = probeActive && probe.getLastPolledHorizontalHeld();
+            long lastReleaseNs = probeActive ? probe.getLastHorizontalReleaseNanos() : 0L;
+
+            cur.samplePosition(nowNs, probeActive, moveKeyHeld, lastReleaseNs, seamScratch);
+            double newRawAlpha = (nowNs - filteredOriginNanos) / periodNs;
+            double releaseRaw = (probeActive && lastReleaseNs > 0L)
+                    ? ((lastReleaseNs - filteredOriginNanos) / periodNs)
+                    : Double.NEGATIVE_INFINITY;
+            double newAlphaXZ = Snapshot.computeEffectiveAlphaFromRaw(newRawAlpha, flying, probeActive, moveKeyHeld, releaseRaw);
+            double newBaseX = px + (cx - px) * newAlphaXZ;
+            double newBaseY = Snapshot.evalVertical(py, cy, nextDy, maxOverDy, newRawAlpha, newAlphaXZ);
+            double newBaseZ = pz + (cz - pz) * newAlphaXZ;
+            double dx = seamScratch[0] - newBaseX;
+            double dy = seamScratch[1] - newBaseY;
+            double dz = seamScratch[2] - newBaseZ;
+            double errSq = dx * dx + dy * dy + dz * dz;
+            double maxSeamDist = computeDynamicSeamMaxDist(Math.max(tickSpeed, lastTickSpeedBlocks));
+            if (errSq > 1e-10 && errSq < maxSeamDist * maxSeamDist) {
+                errX = dx;
+                errY = dy;
+                errZ = dz;
+                hasSeam = true;
+                seamStartNs = nowNs;
+                seamTauNs = computeAdaptiveSeamTauNs(Math.sqrt(errSq));
+                seamCutoffNs = Math.round(seamTauNs * 8.5);
+            } else {
+                errX = 0.0;
+                errY = 0.0;
+                errZ = 0.0;
+                hasSeam = false;
+                seamStartNs = 0L;
+                seamTauNs = SEAM_TAU_NS_MIN;
+                seamCutoffNs = SEAM_CUTOFF_NS_DEFAULT;
+            }
+        }
+
         this.latest = new Snapshot(
                 true, frozen, epoch, filteredOriginNanos, periodNs,
-                px, py, pz, cx, cy, cz, nextDy,
-                keepSeam ? cur.seamErrX : 0.0,
-                keepSeam ? cur.seamErrY : 0.0,
-                keepSeam ? cur.seamErrZ : 0.0,
-                keepSeam ? cur.seamStartNanos : 0L,
-                keepSeam,
+                px, py, pz, cx, cy, cz,
+                nextDy, maxOverDy,
+                errX, errY, errZ, seamStartNs, hasSeam, seamTauNs, seamCutoffNs,
+                flying, tickSpeed,
                 bobEnabled, wdo, wd, ob, b,
                 hasTrackedFov, trackedFovOld, trackedFovCurr, trackedFovNext,
                 camOffsetX, camOffsetY, camOffsetZ
@@ -547,15 +784,19 @@ public final class CameraTrajectoryTracker {
                 cur.valid, cur.frozen, cur.continuityEpoch, cur.tickOriginNanos, cur.tickPeriodNanos,
                 cur.prevX + dOx, cur.prevY + dOy, cur.prevZ + dOz,
                 cur.currX + dOx, cur.currY + dOy, cur.currZ + dOz,
-                cur.nextDy,
+                cur.nextDy, cur.maxOverDy,
                 cur.seamErrX, cur.seamErrY, cur.seamErrZ, cur.seamStartNanos, cur.hasSeamErr,
+                cur.seamTauNs, cur.seamCutoffNs,
+                cur.flying, cur.tickSpeedBlocks,
                 cur.bobViewEnabled, cur.walkDistO, cur.walkDist, cur.oBob, cur.bob,
                 cur.hasFov, cur.fovOld, cur.fovCurr, cur.fovNext,
                 offX, offY, offZ
         );
     }
 
-    private void publishTickSnapshot(Minecraft mc, ClientLevel level, Entity entity, long nowNs, boolean switched) {
+    private void publishTickSnapshot(
+            Minecraft mc, ClientLevel level, Entity entity, long nowNs, boolean switched, int remainingAfterThis
+    ) {
         boolean detached = !mc.options.getCameraType().isFirstPerson();
         if (detached != lastWasDetached) {
             lastWasDetached = detached;
@@ -598,18 +839,16 @@ public final class CameraTrajectoryTracker {
                 || detached
                 || level.tickRateManager().isEntityFrozen(entity);
 
+        boolean flying = (entity instanceof Player pl) && (pl.getAbilities().flying || pl.isFallFlying());
+        double tickSpeedBlocks = discontinuity ? 0.0 : Math.sqrt(stepSq);
+
         double msPerTick = Math.max(10.0, level.tickRateManager().millisecondsPerTick());
         double periodNs = msPerTick * 1_000_000.0;
 
-        if (!hasFilteredOrigin || Math.abs(periodNs - lastPeriodNs) > 100_000.0 || frozen || discontinuity) {
-            filteredOriginNanos = nowNs;
-            hasFilteredOrigin = true;
-        } else {
-            filteredOriginNanos += Math.round(periodNs);
-            if (Math.abs(filteredOriginNanos - nowNs) > Math.round(periodNs * 1.5)) {
-                filteredOriginNanos = nowNs;
-            }
-        }
+        filteredOriginNanos = computeNextFilteredOrigin(
+                hasFilteredOrigin, filteredOriginNanos, lastPeriodNs, periodNs,
+                nowNs, remainingAfterThis, frozen, discontinuity);
+        hasFilteredOrigin = true;
         lastPeriodNs = periodNs;
 
         double px = rawPx + camOffsetX;
@@ -620,40 +859,59 @@ public final class CameraTrajectoryTracker {
         double cz = rawCz + camOffsetZ;
 
         // Predict collision-clamped next-tick vertical displacement when genuinely airborne.
-        // While onGround() is true (walking, stairs, slabs, landing), nextDy stays 0.0 so Y never overshoots.
+        // While onGround() is true (walking, stairs, slabs, landing), nextDy & maxOverDy stay 0.0 so Y never overshoots.
         double nextDy = 0.0;
+        double maxOverDy = 0.0;
         if (!discontinuity && !frozen && !entity.onGround()) {
             double vy = entity.getDeltaMovement().y;
             if (Double.isFinite(vy) && Math.abs(vy) > 1e-5) {
                 vy = Math.max(-3.0, Math.min(2.0, vy));
+                double maxOverTicks = flying ? 1.7 : 0.95;
                 // Clamp against world blocks directly below/above so pre-landing/ceiling continuation never clips
                 Vec3 clamped = Entity.collideBoundingBox(
-                        entity, new Vec3(0.0, vy, 0.0), entity.getBoundingBox(), level, List.of());
-                nextDy = clamped.y;
+                        entity, new Vec3(0.0, vy * maxOverTicks, 0.0), entity.getBoundingBox(), level, List.of());
+                maxOverDy = clamped.y;
+                nextDy = (vy >= 0.0)
+                        ? Math.min(vy, Math.max(0.0, maxOverDy))
+                        : Math.max(vy, Math.min(0.0, maxOverDy));
             }
         }
 
         // Compute C0 seam error between previous live displayed position and new base trajectory at nowNs
         double errX = 0.0, errY = 0.0, errZ = 0.0;
         boolean hasSeam = false;
+        double seamTauNs = SEAM_TAU_NS_MIN;
+        long seamCutoffNs = SEAM_CUTOFF_NS_DEFAULT;
         if (!discontinuity && !frozen && old.valid && !old.frozen && old.continuityEpoch == epoch) {
-            old.samplePosition(nowNs, seamScratch);
+            MovementInputProbe probe = this.movementProbe;
+            boolean probeActive = probe != null && probe.hasPolled();
+            boolean moveKeyHeld = probeActive && probe.getLastPolledHorizontalHeld();
+            long lastReleaseNs = probeActive ? probe.getLastHorizontalReleaseNanos() : 0L;
+
+            old.samplePosition(nowNs, probeActive, moveKeyHeld, lastReleaseNs, seamScratch);
             double newRawAlpha = (nowNs - filteredOriginNanos) / periodNs;
-            double newAlphaXZ = Snapshot.computeEffectiveAlphaFromRaw(newRawAlpha);
+            double releaseRaw = (probeActive && lastReleaseNs > 0L)
+                    ? ((lastReleaseNs - filteredOriginNanos) / periodNs)
+                    : Double.NEGATIVE_INFINITY;
+            double newAlphaXZ = Snapshot.computeEffectiveAlphaFromRaw(newRawAlpha, flying, probeActive, moveKeyHeld, releaseRaw);
             double newBaseX = px + (cx - px) * newAlphaXZ;
-            double newBaseY = Snapshot.evalVertical(py, cy, nextDy, newRawAlpha, newAlphaXZ);
+            double newBaseY = Snapshot.evalVertical(py, cy, nextDy, maxOverDy, newRawAlpha, newAlphaXZ);
             double newBaseZ = pz + (cz - pz) * newAlphaXZ;
             double dx = seamScratch[0] - newBaseX;
             double dy = seamScratch[1] - newBaseY;
             double dz = seamScratch[2] - newBaseZ;
             double errSq = dx * dx + dy * dy + dz * dz;
-            if (errSq > 1e-10 && errSq < SEAM_MAX_ERR_SQ) {
+            double maxSeamDist = computeDynamicSeamMaxDist(Math.max(tickSpeedBlocks, lastTickSpeedBlocks));
+            if (errSq > 1e-10 && errSq < maxSeamDist * maxSeamDist) {
                 errX = dx;
                 errY = dy;
                 errZ = dz;
                 hasSeam = true;
+                seamTauNs = computeAdaptiveSeamTauNs(Math.sqrt(errSq));
+                seamCutoffNs = Math.round(seamTauNs * 8.5);
             }
         }
+        lastTickSpeedBlocks = discontinuity ? 0.0 : tickSpeedBlocks;
 
         boolean bobEnabled = mc.options.bobView().get() && !detached && (entity instanceof Player);
         float wdo = 0.0f, wd = 0.0f, ob = 0.0f, b = 0.0f;
@@ -667,8 +925,10 @@ public final class CameraTrajectoryTracker {
 
         latest = new Snapshot(
                 true, frozen, epoch, filteredOriginNanos, periodNs,
-                px, py, pz, cx, cy, cz, nextDy,
-                errX, errY, errZ, hasSeam ? nowNs : 0L, hasSeam,
+                px, py, pz, cx, cy, cz,
+                nextDy, maxOverDy,
+                errX, errY, errZ, hasSeam ? nowNs : 0L, hasSeam, seamTauNs, seamCutoffNs,
+                flying, tickSpeedBlocks,
                 bobEnabled, wdo, wd, ob, b,
                 hasTrackedFov, trackedFovOld, trackedFovCurr, trackedFovNext,
                 camOffsetX, camOffsetY, camOffsetZ

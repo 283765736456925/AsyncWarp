@@ -8,6 +8,9 @@ import com.fpsgogogo.asyncwarp.benchmark.BenchmarkSolver.SampleMetrics;
 import com.fpsgogogo.asyncwarp.benchmark.BenchmarkSolver.ScaleDecision;
 import com.fpsgogogo.asyncwarp.benchmark.BenchmarkSolver.TrimmedStats;
 import com.fpsgogogo.asyncwarp.compat.IrisCompat;
+import com.fpsgogogo.asyncwarp.compat.ShaderConflictDetector;
+import com.fpsgogogo.asyncwarp.compat.ShaderConflictDetector.DetectedConflict;
+import com.fpsgogogo.asyncwarp.compat.ShaderConflictDetector.ScanReport;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig.ReprojectionMode;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig.UpscaleMode;
@@ -20,8 +23,10 @@ import org.slf4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Non-blocking RenderThread state machine driving the 5-step AsyncWarp benchmark wizard.
@@ -115,6 +120,15 @@ public final class BenchmarkSession {
     private String selectedShaderPack = "";
     private BenchmarkPreset floorPreset = BenchmarkPreset.QUALITY_75;
     private float chosenMotionBlurStrength = 0.0f;
+
+    // Shader conflict detection & .txt rollback snapshots (keyed by raw pack name)
+    private final Map<String, IrisCompat.ShaderPackConfigSnapshot> origPackConfigSnapshots = new LinkedHashMap<>();
+    private ScanReport conflictScanReport = null;
+    private String conflictScannedPackName = "";
+    private final Map<String, Boolean> conflictSelectedToClose = new LinkedHashMap<>();
+    private final List<DetectedConflict> appliedClosedConflicts = new ArrayList<>();
+    private final List<DetectedConflict> keptActiveConflicts = new ArrayList<>();
+    private boolean conflictsStepCompleted = false;
 
     // Live 3-second macro sub-window + hitch + stillness stability monitor (for Step 1, works ON or OFF)
     private final long[] liveEndNanos = new long[LIVE_RING_SIZE];
@@ -260,6 +274,170 @@ public final class BenchmarkSession {
 
     public boolean isOrigShadersEnabled() { return origShadersEnabled; }
     public String getOrigShaderPackName() { return origShaderPackName; }
+
+    public ScanReport getConflictScanReport() {
+        return this.conflictScanReport;
+    }
+
+    public List<DetectedConflict> getAppliedClosedConflicts() {
+        return this.appliedClosedConflicts;
+    }
+
+    public List<DetectedConflict> getKeptActiveConflicts() {
+        return this.keptActiveConflicts;
+    }
+
+    public boolean isConflictsStepCompleted() {
+        return this.conflictsStepCompleted;
+    }
+
+    public void invalidateConflictScanIfPackChanged(String newPack) {
+        String normalized = newPack != null ? newPack : "";
+        if (!normalized.equals(this.conflictScannedPackName)) {
+            this.conflictScanReport = null;
+            this.conflictScannedPackName = "";
+            this.conflictSelectedToClose.clear();
+            this.appliedClosedConflicts.clear();
+            this.keptActiveConflicts.clear();
+            this.conflictsStepCompleted = false;
+        }
+    }
+
+    /**
+     * Scans the currently active shaderpack for conflicting effects.
+     * Caches the baseline pre-modification scan per pack so navigating Back/Forth preserves checkboxes.
+     */
+    public ScanReport scanConflictsForSelectedPack(Minecraft mc) {
+        String pack = this.selectedShaderPack != null ? this.selectedShaderPack : "";
+        if (this.conflictScanReport != null && pack.equals(this.conflictScannedPackName)) {
+            return this.conflictScanReport;
+        }
+        String mcLang = (mc != null && mc.options != null && mc.options.languageCode != null)
+                ? mc.options.languageCode
+                : "en_us";
+        IrisCompat.ShaderPackInspection inspection = IrisCompat.inspectActiveShaderPack(mcLang);
+        ScanReport report = inspection != null
+                ? ShaderConflictDetector.scan(inspection)
+                : ScanReport.empty(pack);
+        this.conflictScanReport = report;
+        this.conflictScannedPackName = pack;
+        this.conflictSelectedToClose.clear();
+        for (DetectedConflict dc : report.activeConflicts()) {
+            this.conflictSelectedToClose.put(dc.optionKey(), Boolean.TRUE);
+        }
+        this.appliedClosedConflicts.clear();
+        this.keptActiveConflicts.clear();
+        this.conflictsStepCompleted = false;
+        LOG.info("[AsyncWarp][Bench] Scanned shaderpack '{}' for conflicts: {} active, {} already off.",
+                pack, report.activeConflicts().size(), report.alreadyOffMatches().size());
+        return report;
+    }
+
+    public boolean isConflictOptionSelected(String optionKey) {
+        return Boolean.TRUE.equals(this.conflictSelectedToClose.get(optionKey));
+    }
+
+    public void toggleConflictOption(String optionKey) {
+        if (optionKey == null || !this.conflictSelectedToClose.containsKey(optionKey)) return;
+        this.conflictSelectedToClose.put(optionKey, !isConflictOptionSelected(optionKey));
+    }
+
+    public void setAllConflictOptionsSelected(boolean selected) {
+        for (String key : new ArrayList<>(this.conflictSelectedToClose.keySet())) {
+            this.conflictSelectedToClose.put(key, selected);
+        }
+    }
+
+    public List<DetectedConflict> getCheckedActiveConflicts() {
+        if (this.conflictScanReport == null) return List.of();
+        List<DetectedConflict> out = new ArrayList<>();
+        for (DetectedConflict dc : this.conflictScanReport.activeConflicts()) {
+            if (isConflictOptionSelected(dc.optionKey())) {
+                out.add(dc);
+            }
+        }
+        return out;
+    }
+
+    public List<DetectedConflict> getUncheckedActiveConflicts() {
+        if (this.conflictScanReport == null) return List.of();
+        List<DetectedConflict> out = new ArrayList<>();
+        for (DetectedConflict dc : this.conflictScanReport.activeConflicts()) {
+            if (!isConflictOptionSelected(dc.optionKey())) {
+                out.add(dc);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Applies the user's shader conflict selection on RenderThread.
+     * Snapshots shaderpacks/<pack>.txt before any mutation so Cancel/Discard restores 100% cleanly.
+     * Returns empty string on success, or a localized/descriptive error message on failure (after rollback).
+     */
+    public String applyConflictSelection(boolean keepAll) {
+        if (this.conflictScanReport == null || this.conflictScanReport.activeConflicts().isEmpty()) {
+            this.appliedClosedConflicts.clear();
+            this.keptActiveConflicts.clear();
+            this.conflictsStepCompleted = true;
+            return "";
+        }
+
+        String pack = this.selectedShaderPack != null ? this.selectedShaderPack : "";
+        List<DetectedConflict> toClose = keepAll ? List.of() : getCheckedActiveConflicts();
+        List<DetectedConflict> toKeep = keepAll
+                ? new ArrayList<>(this.conflictScanReport.activeConflicts())
+                : getUncheckedActiveConflicts();
+
+        boolean previouslyModified = !this.appliedClosedConflicts.isEmpty();
+        if (toClose.isEmpty() && !previouslyModified) {
+            // Zero Iris reload when nothing needs to be turned off and we hadn't modified this pack yet.
+            this.appliedClosedConflicts.clear();
+            this.keptActiveConflicts.clear();
+            this.keptActiveConflicts.addAll(toKeep);
+            this.conflictsStepCompleted = true;
+            return "";
+        }
+
+        IrisCompat.ShaderPackConfigSnapshot snap = this.origPackConfigSnapshots.computeIfAbsent(
+                pack, IrisCompat::snapshotShaderPackConfig);
+
+        Map<String, String> overrides = new LinkedHashMap<>();
+        for (DetectedConflict dc : toClose) {
+            overrides.put(dc.optionKey(), dc.targetOffValue());
+        }
+
+        boolean ok;
+        if (previouslyModified) {
+            IrisCompat.restoreShaderPackConfigFileOnly(snap);
+            if (overrides.isEmpty()) {
+                ok = IrisCompat.applyShaderState(true, pack);
+            } else {
+                ok = IrisCompat.applyShaderPackOptions(overrides);
+            }
+        } else {
+            ok = IrisCompat.applyShaderPackOptions(overrides);
+        }
+
+        if (!ok) {
+            String err = IrisCompat.getLastLoadError();
+            IrisCompat.restoreShaderPackConfigAndReload(snap, true, pack);
+            this.appliedClosedConflicts.clear();
+            this.keptActiveConflicts.clear();
+            this.keptActiveConflicts.addAll(this.conflictScanReport.activeConflicts());
+            this.conflictsStepCompleted = false;
+            return err.isEmpty() ? tr("screen.asyncwarp.bench.conflict.apply_failed") : err;
+        }
+
+        this.appliedClosedConflicts.clear();
+        this.appliedClosedConflicts.addAll(toClose);
+        this.keptActiveConflicts.clear();
+        this.keptActiveConflicts.addAll(toKeep);
+        this.conflictsStepCompleted = true;
+        LOG.info("[AsyncWarp][Bench] Applied shader conflict closure for '{}': closed={}, kept={}",
+                pack, overrides.keySet(), toKeep.stream().map(DetectedConflict::optionKey).toList());
+        return "";
+    }
 
     public StabilityState getStabilityState() { return stabilityState; }
     public double getLiveFps() { return liveFps; }
@@ -1050,13 +1228,26 @@ public final class BenchmarkSession {
 
         LatencyTelemetry.get().setOverscanAutoDowngraded(false, "");
 
-        // Restore Iris shader state only if it actually changed
+        // Restore any modified shaderpack .txt snapshots and Iris shader state cleanly
         if (IrisCompat.isIrisLoaded()) {
+            boolean restoredAnySnapshot = false;
+            if (!this.origPackConfigSnapshots.isEmpty()) {
+                for (IrisCompat.ShaderPackConfigSnapshot snap : this.origPackConfigSnapshots.values()) {
+                    IrisCompat.restoreShaderPackConfigFileOnly(snap);
+                }
+                restoredAnySnapshot = true;
+            }
             boolean curEnabled = IrisCompat.isShaderPackInUse() || IrisCompat.areShadersConfiguredEnabled();
             String curPack = IrisCompat.getConfiguredShaderPackName();
+            boolean origPackModified = this.origShadersEnabled
+                    && this.origPackConfigSnapshots.containsKey(this.origShaderPackName);
             if (curEnabled != this.origShadersEnabled
-                    || (this.origShadersEnabled && !curPack.equals(this.origShaderPackName))) {
+                    || (this.origShadersEnabled && !curPack.equals(this.origShaderPackName))
+                    || origPackModified) {
                 IrisCompat.applyShaderState(this.origShadersEnabled, this.origShaderPackName);
+            } else if (restoredAnySnapshot) {
+                LOG.info("[AsyncWarp][Bench] Restored {} modified shaderpack .txt snapshot(s).",
+                        this.origPackConfigSnapshots.size());
             }
         }
         restoreCameraType(mc);

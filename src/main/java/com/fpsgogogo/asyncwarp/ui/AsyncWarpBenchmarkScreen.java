@@ -10,6 +10,9 @@ import com.fpsgogogo.asyncwarp.benchmark.BenchmarkSolver.OverscanStrategy;
 import com.fpsgogogo.asyncwarp.benchmark.BenchmarkSolver.VsyncStatus;
 import com.fpsgogogo.asyncwarp.benchmark.VramSnapshot;
 import com.fpsgogogo.asyncwarp.compat.IrisCompat;
+import com.fpsgogogo.asyncwarp.compat.ShaderConflictDetector.DetectedConflict;
+import com.fpsgogogo.asyncwarp.compat.ShaderConflictDetector.ScanReport;
+import com.fpsgogogo.asyncwarp.compat.ShaderConflictDetector.Severity;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
 import com.fpsgogogo.asyncwarp.core.AsyncWarpController;
 import com.fpsgogogo.asyncwarp.core.AsyncWarpController.PreviewCameraState;
@@ -29,23 +32,21 @@ import org.lwjgl.glfw.GLFW;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
- * 7-step pure-Vanilla MC 1.21.1 Auto-Benchmark & Config Recommendation Wizard:
- *  Step 1: Scene stability check (with live 3s FPS/drift indicator) + Shader ON/OFF intent
- *  Step 2: Select common Iris shaderpack (only if user chose Shader ON)
- *  Step 3: 5 super-resolution quality floor presets with LARGE-GUI-PROOF bottom dock + 'H' fullscreen preview
- *  Step 4: Non-blocking automated benchmark progress overlay (camera locked)
- *  Step 5: Post-benchmark live 6DoF Overscan strategy A/B preview (auto-skipped when both strategies match)
- *  Step 6: Live 6DoF preview & Motion Blur intensity selection (defaults to OFF)
- *  Step 7: Transparent comparison report with strategy switcher & discard (confirm) / apply
+ * Pure-Vanilla MC 1.21.1 Auto-Benchmark & Config Recommendation Wizard:
+ *  - No-shader flow (6 steps): Setup -> SR Preview -> Run -> Overscan A/B -> Motion Blur -> Result
+ *  - Shader flow (8 steps):    Setup -> Select Shader -> Conflict Check -> SR Preview -> Run -> Overscan A/B -> Motion Blur -> Result
  */
 public final class AsyncWarpBenchmarkScreen extends Screen {
     public enum Step {
         ENV_AND_SHADER,
         SELECT_SHADER,
+        SHADER_CONFLICTS,
         SR_PREVIEW,
         RUNNING,
         OVERSCAN_PREVIEW,
@@ -86,6 +87,23 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     private String step2Error = "";
     private boolean step2PendingLoad = false;
     private int step2LoadNoticeFrames = 0;
+
+    // Step 3 (shader flow): Shader conflict detection & two-step confirmation state
+    private double conflictScroll = 0.0;
+    private int conflictListX, conflictListY, conflictListW, conflictListH;
+    private static final int CONFLICT_ROW_H = 29;
+    private int conflictDetailX, conflictDetailY, conflictDetailW, conflictDetailH;
+    private String conflictError = "";
+    private boolean conflictPendingApply = false;
+    private boolean conflictPendingKeepAll = false;
+    private int conflictApplyNoticeFrames = 0;
+    private Button conflictApplyBtn;
+    private boolean confirmingKeepConflicts = false;
+    private boolean modalKeepAll = false;
+    private int keepModalX, keepModalY, keepModalW, keepModalH;
+    private List<FormattedCharSequence> keepModalBodyLines = List.of();
+    private Button keepModalBackBtn;
+    private Button keepModalConfirmBtn;
 
     // Step 3: Large-GUI-proof SR preview state
     private static final float[] ZOOM_LEVELS = {1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
@@ -185,6 +203,24 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         rebuildStepWidgets();
     }
 
+    private int getTotalDisplaySteps() {
+        return this.session.isUseShaders() ? 8 : 6;
+    }
+
+    private int getCurrentDisplayStepNumber() {
+        boolean sh = this.session.isUseShaders();
+        return switch (this.step) {
+            case ENV_AND_SHADER -> 1;
+            case SELECT_SHADER -> 2;
+            case SHADER_CONFLICTS -> 3;
+            case SR_PREVIEW -> sh ? 4 : 2;
+            case RUNNING -> sh ? 5 : 3;
+            case OVERSCAN_PREVIEW -> sh ? 6 : 4;
+            case MOTION_BLUR -> sh ? 7 : 5;
+            case RESULT -> sh ? 8 : 6;
+        };
+    }
+
     private void setStep(Step next) {
         if (isPanPreviewStep(this.step) && !isPanPreviewStep(next)) {
             restorePanPreviewPose();
@@ -192,6 +228,9 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         this.step = next;
         this.step2Error = "";
         this.step2PendingLoad = false;
+        this.conflictError = "";
+        this.conflictPendingApply = false;
+        this.confirmingKeepConflicts = false;
         this.compareNativeActive = false;
         this.compareOtherStrategyActive = false;
         if (next != Step.OVERSCAN_PREVIEW) {
@@ -205,6 +244,10 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         if (next == Step.SELECT_SHADER) {
             AsyncWarpController.get().setPreviewCameraState(PreviewCameraState.INACTIVE);
             refreshShaderList();
+        } else if (next == Step.SHADER_CONFLICTS) {
+            AsyncWarpController.get().setPreviewCameraState(PreviewCameraState.INACTIVE);
+            this.conflictScroll = 0.0;
+            this.session.scanConflictsForSelectedPack(this.minecraft);
         } else if (next == Step.SR_PREVIEW) {
             AsyncWarpController.get().setPreviewCameraState(PreviewCameraState.INACTIVE);
             this.previewUiHidden = false;
@@ -383,10 +426,12 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         this.osStrategyBalancedBtn = null;
         this.resultPureOobBtn = null;
         this.resultBalancedBtn = null;
+        this.conflictApplyBtn = null;
 
         switch (this.step) {
             case ENV_AND_SHADER -> buildStep1Widgets();
             case SELECT_SHADER -> buildStep2Widgets();
+            case SHADER_CONFLICTS -> buildStepConflictsWidgets();
             case SR_PREVIEW -> buildStep3Widgets();
             case RUNNING -> buildStep4Widgets();
             case OVERSCAN_PREVIEW -> buildStepOverscanPreviewWidgets();
@@ -523,7 +568,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         // Skip reload if the exact selected shaderpack is already live
         String activeName = IrisCompat.getConfiguredShaderPackName();
         if (IrisCompat.isShaderPackInUse() && pack.equals(activeName)) {
-            setStep(Step.SR_PREVIEW);
+            setStep(Step.SHADER_CONFLICTS);
             return;
         }
         this.step2Error = "";
@@ -542,7 +587,204 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                     : err;
             return;
         }
+        setStep(Step.SHADER_CONFLICTS);
+    }
+
+    // =========================================================================
+    // Step 3 (Shader Flow): One-Click Shader Conflict Closure + Two-Step Confirm
+    // =========================================================================
+
+    private void buildStepConflictsWidgets() {
+        this.panelW = Math.min(410, Math.max(260, this.width - 16));
+        this.panelH = Math.min(Math.max(200, this.height - 16), 278);
+        this.panelX = (this.width - this.panelW) / 2;
+        this.panelY = (this.height - this.panelH) / 2;
+
+        ScanReport report = this.session.getConflictScanReport();
+        List<DetectedConflict> active = report != null ? report.activeConflicts() : List.of();
+        int footY = this.panelY + this.panelH - 26;
+        int gap = 4;
+
+        if (active.isEmpty()) {
+            int backW = 76;
+            int contW = this.panelW - 20 - backW - gap;
+            this.addRenderableWidget(Button.builder(
+                    Component.translatable("screen.asyncwarp.btn.back"),
+                    b -> setStep(Step.SELECT_SHADER)
+            ).bounds(this.panelX + 10, footY, backW, 20).build());
+
+            this.addRenderableWidget(TintedButton.green(
+                    this.panelX + 10 + backW + gap, footY, contW, 20,
+                    Component.translatable("screen.asyncwarp.bench.conflict.clean_continue"),
+                    b -> {
+                        this.session.applyConflictSelection(true);
+                        setStep(Step.SR_PREVIEW);
+                    }
+            ));
+            return;
+        }
+
+        this.conflictListX = this.panelX + 10;
+        this.conflictListY = this.panelY + 33;
+        this.conflictListW = this.panelW - 20;
+        this.conflictDetailH = (this.height < 260) ? 34 : 42;
+        int errGap = this.conflictError.isEmpty() ? 0 : 12;
+        this.conflictListH = Math.max(CONFLICT_ROW_H + 4, this.panelH - 33 - this.conflictDetailH - 36 - errGap);
+        this.conflictDetailX = this.conflictListX;
+        this.conflictDetailY = this.conflictListY + this.conflictListH + 4;
+        this.conflictDetailW = this.conflictListW;
+
+        int avail = this.panelW - 20 - gap * 2;
+        int backW = 62;
+        int keepW = Math.min(98, Math.max(76, (avail - backW) * 40 / 100));
+        int applyW = avail - backW - keepW;
+
+        this.addRenderableWidget(Button.builder(
+                Component.translatable("screen.asyncwarp.btn.back"),
+                b -> setStep(Step.SELECT_SHADER)
+        ).bounds(this.panelX + 10, footY, backW, 20).build());
+
+        this.addRenderableWidget(TintedButton.red(
+                this.panelX + 10 + backW + gap, footY, keepW, 20,
+                Component.translatable("screen.asyncwarp.bench.conflict.btn.keep_all"),
+                b -> openKeepConflictsModal(true)
+        ));
+
+        this.conflictApplyBtn = TintedButton.green(
+                this.panelX + 10 + backW + keepW + gap * 2, footY, applyW, 20,
+                Component.empty(),
+                b -> onClickConflictApply()
+        );
+        updateConflictApplyButtonLabel();
+        this.addRenderableWidget(this.conflictApplyBtn);
+    }
+
+    private void updateConflictApplyButtonLabel() {
+        if (this.conflictApplyBtn == null) return;
+        ScanReport report = this.session.getConflictScanReport();
+        int total = report != null ? report.activeConflicts().size() : 0;
+        int checked = this.session.getCheckedActiveConflicts().size();
+        if (total > 0 && checked == total) {
+            this.conflictApplyBtn.setMessage(Component.translatable("screen.asyncwarp.bench.conflict.btn.close_all"));
+        } else {
+            this.conflictApplyBtn.setMessage(Component.translatable(
+                    "screen.asyncwarp.bench.conflict.btn.close_partial", checked, total));
+        }
+    }
+
+    private void onClickConflictApply() {
+        List<DetectedConflict> unchecked = this.session.getUncheckedActiveConflicts();
+        if (!unchecked.isEmpty()) {
+            // Player manually left >=1 conflict enabled -> require two-step risk confirmation!
+            openKeepConflictsModal(false);
+            return;
+        }
+        // All detected conflicts are checked -> apply directly with loading banner (cancel rolls back 100%).
+        beginApplyConflicts(false);
+    }
+
+    private void beginApplyConflicts(boolean keepAll) {
+        boolean needsReload = false;
+        boolean previouslyModified = !this.session.getAppliedClosedConflicts().isEmpty();
+        if (previouslyModified) {
+            needsReload = true;
+        } else if (!keepAll && !this.session.getCheckedActiveConflicts().isEmpty()) {
+            needsReload = true;
+        }
+        if (!needsReload) {
+            this.session.applyConflictSelection(keepAll);
+            setStep(Step.SR_PREVIEW);
+            return;
+        }
+        this.conflictError = "";
+        this.conflictPendingKeepAll = keepAll;
+        this.conflictPendingApply = true;
+        this.conflictApplyNoticeFrames = 2;
+    }
+
+    private void executePendingConflictApply() {
+        this.conflictPendingApply = false;
+        String err = this.session.applyConflictSelection(this.conflictPendingKeepAll);
+        if (!err.isEmpty()) {
+            this.conflictError = err;
+            rebuildStepWidgets();
+            return;
+        }
         setStep(Step.SR_PREVIEW);
+    }
+
+    private void openKeepConflictsModal(boolean keepAll) {
+        this.modalKeepAll = keepAll;
+        layoutKeepConflictsModal();
+        this.confirmingKeepConflicts = true;
+    }
+
+    private void layoutKeepConflictsModal() {
+        this.keepModalW = Math.min(350, Math.max(244, this.width - 20));
+        ScanReport report = this.session.getConflictScanReport();
+        List<DetectedConflict> kept = this.modalKeepAll
+                ? (report != null ? report.activeConflicts() : List.of())
+                : this.session.getUncheckedActiveConflicts();
+
+        Set<String> catNames = new LinkedHashSet<>();
+        Set<String> riskLines = new LinkedHashSet<>();
+        for (DetectedConflict dc : kept) {
+            catNames.add(Component.translatable(dc.category().nameKey).getString());
+            riskLines.add("• " + Component.translatable(dc.category().shortRiskKey).getString());
+        }
+
+        int wrapW = Math.max(100, this.keepModalW - 24);
+        List<FormattedCharSequence> lines = new ArrayList<>();
+        String itemsText = Component.translatable(
+                "screen.asyncwarp.bench.conflict.modal.items", String.join("、", catNames)).getString();
+        lines.addAll(this.font.split(Component.literal("§e" + itemsText), wrapW));
+        lines.addAll(this.font.split(Component.translatable("screen.asyncwarp.bench.conflict.modal.risk_hdr"), wrapW));
+        for (String r : riskLines) {
+            lines.addAll(this.font.split(Component.literal("§c" + r), wrapW));
+        }
+        lines.addAll(this.font.split(Component.translatable("screen.asyncwarp.bench.conflict.modal.extra"), wrapW));
+
+        int maxBodyLines = Math.max(4, (this.height - 80) / 9);
+        if (lines.size() > maxBodyLines) {
+            lines = new ArrayList<>(lines.subList(0, maxBodyLines));
+        }
+        this.keepModalBodyLines = lines;
+        this.keepModalH = Math.min(this.height - 16, Math.max(106, 28 + this.keepModalBodyLines.size() * 9 + 34));
+        this.keepModalX = (this.width - this.keepModalW) / 2;
+        this.keepModalY = (this.height - this.keepModalH) / 2;
+
+        int btnGap = 6;
+        int btnW = (this.keepModalW - 20 - btnGap) / 2;
+        int btnY = this.keepModalY + this.keepModalH - 26;
+        this.keepModalBackBtn = TintedButton.green(
+                this.keepModalX + 10, btnY, btnW, 20,
+                Component.translatable("screen.asyncwarp.bench.conflict.modal.back"),
+                b -> this.confirmingKeepConflicts = false
+        );
+        this.keepModalConfirmBtn = TintedButton.red(
+                this.keepModalX + 10 + btnW + btnGap, btnY, this.keepModalW - 20 - btnW - btnGap, 20,
+                Component.translatable("screen.asyncwarp.bench.conflict.modal.confirm"),
+                b -> {
+                    this.confirmingKeepConflicts = false;
+                    beginApplyConflicts(this.modalKeepAll);
+                }
+        );
+    }
+
+    private String formatConflictValueLabel(DetectedConflict dc, boolean current) {
+        if (dc.isBoolean()) {
+            boolean isOn = "ON".equalsIgnoreCase(current ? dc.currentValueLabel() : dc.targetOffValueLabel());
+            return Component.translatable(isOn
+                    ? "screen.asyncwarp.bench.conflict.val_on"
+                    : "screen.asyncwarp.bench.conflict.val_off").getString();
+        }
+        return current ? dc.currentValueLabel() : dc.targetOffValueLabel();
+    }
+
+    private int getConflictMaxScroll() {
+        ScanReport report = this.session.getConflictScanReport();
+        int count = report != null ? report.activeConflicts().size() : 0;
+        return Math.max(0, count * CONFLICT_ROW_H + 4 - this.conflictListH);
     }
 
     // =========================================================================
@@ -629,7 +871,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
 
         Button backBtn = Button.builder(
                 Component.translatable("screen.asyncwarp.bench.step3.back"),
-                b -> setStep(this.session.isUseShaders() ? Step.SELECT_SHADER : Step.ENV_AND_SHADER)
+                b -> setStep(this.session.isUseShaders() ? Step.SHADER_CONFLICTS : Step.ENV_AND_SHADER)
         ).bounds(rightX - goW - gap - backW, row2Y, backW, 18).build();
         this.previewButtons.add(backBtn);
     }
@@ -1106,11 +1348,16 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         if (this.rmbDragging && (this.minecraft == null || !this.minecraft.isWindowActive())) {
             finishRmbDrag();
         }
-        // Advance blocking-notice Iris load in Step 2 or benchmark state machine in Step 4
+        // Advance blocking-notice Iris load in Step 2, conflict apply in Step 3, or benchmark state machine
         if (this.step == Step.SELECT_SHADER && this.step2PendingLoad) {
             this.step2LoadNoticeFrames--;
             if (this.step2LoadNoticeFrames <= 0) {
                 executeStep2ShaderLoad();
+            }
+        } else if (this.step == Step.SHADER_CONFLICTS && this.conflictPendingApply) {
+            this.conflictApplyNoticeFrames--;
+            if (this.conflictApplyNoticeFrames <= 0) {
+                executePendingConflictApply();
             }
         } else if (this.step == Step.RUNNING) {
             this.session.tickOnRenderThread(this.minecraft);
@@ -1125,6 +1372,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         switch (this.step) {
             case ENV_AND_SHADER -> renderStep1(gg, mouseX, mouseY, partialTick);
             case SELECT_SHADER -> renderStep2(gg, mouseX, mouseY, partialTick);
+            case SHADER_CONFLICTS -> renderStepConflicts(gg, mouseX, mouseY, partialTick);
             case SR_PREVIEW -> renderStep3(gg, mouseX, mouseY, partialTick);
             case RUNNING -> renderStep4(gg, mouseX, mouseY, partialTick);
             case OVERSCAN_PREVIEW -> renderStepOverscanPreview(gg, mouseX, mouseY, partialTick);
@@ -1200,7 +1448,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
 
             // Pass 2: Text
             gg.drawCenteredString(this.font,
-                    Component.translatable("screen.asyncwarp.bench.step1.title"),
+                    Component.translatable("screen.asyncwarp.bench.step1.title",
+                            getCurrentDisplayStepNumber(), getTotalDisplaySteps()),
                     this.panelX + this.panelW / 2, this.panelY + 10, COL_WHITE);
             int y = this.panelY + 28;
             for (FormattedCharSequence line : guideLines) {
@@ -1244,7 +1493,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                     this.shaderListX + this.shaderListW, this.shaderListY + this.shaderListH, 0x60000000);
             gg.renderOutline(this.shaderListX, this.shaderListY, this.shaderListW, this.shaderListH, COL_INSET_BORDER);
             gg.drawCenteredString(this.font,
-                    Component.translatable("screen.asyncwarp.bench.step2.title"),
+                    Component.translatable("screen.asyncwarp.bench.step2.title",
+                            getCurrentDisplayStepNumber(), getTotalDisplaySteps()),
                     this.panelX + this.panelW / 2, this.panelY + 10, COL_WHITE);
             gg.drawString(this.font, Component.translatable("screen.asyncwarp.bench.step2.subtitle"),
                     this.panelX + 12, this.panelY + 22, COL_GRAY, true);
@@ -1321,6 +1571,217 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         }
     }
 
+    private void renderStepConflicts(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+        gg.fill(0, 0, this.width, this.height, 0x55000000);
+        drawVanillaPanel(gg, this.panelX, this.panelY, this.panelW, this.panelH, 0x42000000);
+
+        final ScanReport report = this.session.getConflictScanReport();
+        final List<DetectedConflict> active = report != null ? report.activeConflicts() : List.of();
+        final List<DetectedConflict> alreadyOff = report != null ? report.alreadyOffMatches() : List.of();
+        final String packLabel = this.session.getSelectedShaderPack();
+
+        final Component title = Component.translatable("screen.asyncwarp.bench.conflict.title",
+                getCurrentDisplayStepNumber(), getTotalDisplaySteps());
+
+        if (active.isEmpty()) {
+            final String sub = Component.translatable("screen.asyncwarp.bench.conflict.subtitle_clean", packLabel).getString();
+            final int boxX = this.panelX + 14;
+            final int boxY = this.panelY + 42;
+            final int boxW = this.panelW - 28;
+            final int boxH = Math.max(76, this.panelH - 80);
+
+            Set<String> offNames = new LinkedHashSet<>();
+            for (DetectedConflict dc : alreadyOff) {
+                offNames.add(Component.translatable(dc.category().nameKey).getString());
+            }
+            final String cleanNote = offNames.isEmpty()
+                    ? Component.translatable("screen.asyncwarp.bench.conflict.clean_empty_hint").getString()
+                    : Component.translatable("screen.asyncwarp.bench.conflict.clean_sub", String.join("、", offNames)).getString();
+            final List<FormattedCharSequence> noteLines = this.font.split(Component.literal(cleanNote), boxW - 20);
+
+            gg.drawManaged(() -> {
+                gg.fill(boxX, boxY, boxX + boxW, boxY + boxH, 0x7016381A);
+                gg.renderOutline(boxX, boxY, boxW, boxH, COL_GREEN);
+                gg.drawCenteredString(this.font, title, this.panelX + this.panelW / 2, this.panelY + 10, COL_WHITE);
+                gg.drawString(this.font, this.font.plainSubstrByWidth(sub, this.panelW - 20),
+                        this.panelX + 10, this.panelY + 22, COL_GRAY, true);
+                gg.drawCenteredString(this.font,
+                        Component.translatable("screen.asyncwarp.bench.conflict.clean_title"),
+                        boxX + boxW / 2, boxY + 18, COL_GREEN);
+                int ny = boxY + 36;
+                for (FormattedCharSequence line : noteLines) {
+                    if (ny + 9 > boxY + boxH - 6) break;
+                    gg.drawString(this.font, line, boxX + 10, ny, COL_TEXT, true);
+                    ny += 10;
+                }
+            });
+
+            super.render(gg, mouseX, mouseY, partialTick);
+            return;
+        }
+
+        final String sub = Component.translatable(
+                "screen.asyncwarp.bench.conflict.subtitle", packLabel, active.size()).getString();
+
+        Screen.renderMenuBackgroundTexture(gg, INWORLD_MENU_LIST_BACKGROUND,
+                this.conflictListX, this.conflictListY, 0.0F, 0.0F, this.conflictListW, this.conflictListH);
+
+        gg.drawManaged(() -> {
+            gg.fill(this.conflictListX, this.conflictListY,
+                    this.conflictListX + this.conflictListW, this.conflictListY + this.conflictListH, 0x60000000);
+            gg.renderOutline(this.conflictListX, this.conflictListY, this.conflictListW, this.conflictListH, COL_INSET_BORDER);
+            gg.fill(this.conflictDetailX, this.conflictDetailY,
+                    this.conflictDetailX + this.conflictDetailW, this.conflictDetailY + this.conflictDetailH, 0x85000000);
+            gg.renderOutline(this.conflictDetailX, this.conflictDetailY, this.conflictDetailW, this.conflictDetailH, COL_INSET_BORDER);
+            gg.drawCenteredString(this.font, title, this.panelX + this.panelW / 2, this.panelY + 10, COL_WHITE);
+            gg.drawString(this.font, this.font.plainSubstrByWidth(sub, this.panelW - 20),
+                    this.panelX + 10, this.panelY + 22, COL_YELLOW, true);
+        });
+
+        final int scrollPx = (int) Math.round(this.conflictScroll);
+        final int maxScroll = getConflictMaxScroll();
+        final int rowRightPad = maxScroll > 0 ? 9 : 2;
+        final boolean suppressHover = this.confirmingKeepConflicts || this.conflictPendingApply;
+        DetectedConflict hoveredConflict = null;
+
+        gg.enableScissor(this.conflictListX + 1, this.conflictListY + 1,
+                this.conflictListX + this.conflictListW - 1, this.conflictListY + this.conflictListH - 1);
+        for (int i = 0; i < active.size(); i++) {
+            DetectedConflict dc = active.get(i);
+            int ry = this.conflictListY + 2 + i * CONFLICT_ROW_H - scrollPx;
+            if (ry + CONFLICT_ROW_H < this.conflictListY || ry > this.conflictListY + this.conflictListH) continue;
+            boolean isHov = !suppressHover
+                    && mouseX >= this.conflictListX + 1
+                    && mouseX < this.conflictListX + this.conflictListW - rowRightPad
+                    && mouseY >= ry && mouseY < ry + CONFLICT_ROW_H
+                    && mouseY >= this.conflictListY && mouseY < this.conflictListY + this.conflictListH;
+            if (isHov) {
+                hoveredConflict = dc;
+            }
+        }
+
+        final int rowRightPadFinal = rowRightPad;
+        final DetectedConflict hoveredRef = hoveredConflict;
+        gg.drawManaged(() -> {
+            // Pass 1: Row fills & outlines
+            for (int i = 0; i < active.size(); i++) {
+                DetectedConflict dc = active.get(i);
+                int ry = this.conflictListY + 2 + i * CONFLICT_ROW_H - scrollPx;
+                if (ry + CONFLICT_ROW_H < this.conflictListY || ry > this.conflictListY + this.conflictListH) continue;
+                boolean checked = this.session.isConflictOptionSelected(dc.optionKey());
+                boolean isHov = (dc == hoveredRef);
+                int rx0 = this.conflictListX + 2;
+                int rx1 = this.conflictListX + this.conflictListW - rowRightPadFinal;
+                int bg = isHov ? 0x60FFFFFF : (checked ? 0x50183A1E : 0x503A2418);
+                gg.fill(rx0, ry, rx1, ry + CONFLICT_ROW_H - 2, bg);
+                gg.renderOutline(rx0, ry, rx1 - rx0, CONFLICT_ROW_H - 2,
+                        checked ? 0xFF3E8E4A : 0xFFAA6633);
+            }
+            // Pass 2: Row text
+            for (int i = 0; i < active.size(); i++) {
+                DetectedConflict dc = active.get(i);
+                int ry = this.conflictListY + 2 + i * CONFLICT_ROW_H - scrollPx;
+                if (ry + CONFLICT_ROW_H < this.conflictListY || ry > this.conflictListY + this.conflictListH) continue;
+                boolean checked = this.session.isConflictOptionSelected(dc.optionKey());
+                int rx0 = this.conflictListX + 2;
+                int rx1 = this.conflictListX + this.conflictListW - rowRightPadFinal;
+
+                String sevRaw = Component.translatable(dc.category().severity.labelKey).getString();
+                String sevBadge = (dc.category().severity == Severity.HIGH ? "§c[" : "§e[") + sevRaw + "]";
+                int sevW = this.font.width(sevBadge);
+
+                String cb = checked ? "§a[✓] " : "§7[ ] ";
+                String catName = Component.translatable(dc.category().nameKey).getString();
+                String curLbl = formatConflictValueLabel(dc, true);
+                String tgtLbl = formatConflictValueLabel(dc, false);
+                String line1 = cb + catName + " §7(" + dc.optionKey() + ": " + curLbl + "→" + tgtLbl + ")";
+                int line1MaxW = Math.max(40, (rx1 - rx0) - sevW - 12);
+                gg.drawString(this.font, this.font.plainSubstrByWidth(line1, line1MaxW),
+                        rx0 + 4, ry + 4, checked ? COL_WHITE : COL_GRAY, true);
+                gg.drawString(this.font, sevBadge, rx1 - sevW - 4, ry + 4, COL_WHITE, true);
+
+                String riskShort = Component.translatable(dc.category().shortRiskKey).getString();
+                String line2 = Component.translatable("screen.asyncwarp.bench.conflict.risk_prefix", riskShort).getString();
+                gg.drawString(this.font, this.font.plainSubstrByWidth(line2, Math.max(40, rx1 - rx0 - 20)),
+                        rx0 + 18, ry + 15, checked ? 0xFFFFCC66 : COL_YELLOW, true);
+            }
+        });
+        gg.disableScissor();
+
+        if (maxScroll > 0) {
+            int trackH = this.conflictListH - 2;
+            int totalH = active.size() * CONFLICT_ROW_H + 4;
+            int thumbH = Mth.clamp((int) ((float) (trackH * trackH) / Math.max(1, totalH)), 20, trackH);
+            int thumbY = this.conflictListY + 1 + (int) Math.round((this.conflictScroll / maxScroll) * (trackH - thumbH));
+            int sx = this.conflictListX + this.conflictListW - 7;
+            gg.blitSprite(SCROLLER_BACKGROUND_SPRITE, sx, this.conflictListY + 1, 6, trackH);
+            gg.blitSprite(SCROLLER_SPRITE, sx, thumbY, 6, thumbH);
+        }
+
+        // Hover detail box
+        Component detailComp = hoveredConflict != null
+                ? Component.translatable(hoveredConflict.category().detailRiskKey)
+                : Component.translatable("screen.asyncwarp.bench.conflict.detail_default");
+        List<FormattedCharSequence> detailLines = this.font.split(detailComp, Math.max(60, this.conflictDetailW - 8));
+        int maxDetailLines = Math.max(1, (this.conflictDetailH - 4) / 9);
+        int dy = this.conflictDetailY + 3;
+        for (int i = 0; i < Math.min(maxDetailLines, detailLines.size()); i++) {
+            gg.drawString(this.font, detailLines.get(i), this.conflictDetailX + 4, dy + i * 9,
+                    hoveredConflict != null ? COL_TEXT : COL_GRAY, true);
+        }
+
+        if (!this.conflictError.isEmpty()) {
+            String trimmed = this.font.plainSubstrByWidth("§c" + this.conflictError, this.panelW - 20);
+            gg.drawString(this.font, trimmed, this.panelX + 10, this.panelY + this.panelH - 38, COL_RED, true);
+        }
+
+        int bgMouseX = suppressHover ? -1000 : mouseX;
+        int bgMouseY = suppressHover ? -1000 : mouseY;
+        super.render(gg, bgMouseX, bgMouseY, partialTick);
+
+        if (this.confirmingKeepConflicts) {
+            renderKeepConflictsModal(gg, mouseX, mouseY, partialTick);
+        } else if (this.conflictPendingApply) {
+            renderLoadingBanner(gg, Component.translatable("screen.asyncwarp.bench.conflict.applying").getString());
+        }
+    }
+
+    private void renderKeepConflictsModal(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+        gg.flush();
+        gg.pose().pushPose();
+        gg.pose().translate(0.0F, 0.0F, 300.0F);
+
+        gg.fill(0, 0, this.width, this.height, 0xB8000000);
+
+        gg.pose().translate(0.0F, 0.0F, 10.0F);
+        gg.fill(this.keepModalX, this.keepModalY,
+                this.keepModalX + this.keepModalW, this.keepModalY + this.keepModalH,
+                0xF4121212);
+        drawVanillaPanel(gg, this.keepModalX, this.keepModalY,
+                this.keepModalW, this.keepModalH, 0x60000000);
+
+        gg.pose().translate(0.0F, 0.0F, 10.0F);
+        gg.drawCenteredString(this.font,
+                Component.translatable("screen.asyncwarp.bench.conflict.modal.title"),
+                this.keepModalX + this.keepModalW / 2, this.keepModalY + 10, COL_YELLOW);
+
+        int textY = this.keepModalY + 25;
+        for (int i = 0; i < this.keepModalBodyLines.size(); i++) {
+            gg.drawString(this.font, this.keepModalBodyLines.get(i),
+                    this.keepModalX + 12, textY + i * 9, COL_WHITE, true);
+        }
+
+        if (this.keepModalBackBtn != null) {
+            this.keepModalBackBtn.render(gg, mouseX, mouseY, partialTick);
+        }
+        if (this.keepModalConfirmBtn != null) {
+            this.keepModalConfirmBtn.render(gg, mouseX, mouseY, partialTick);
+        }
+
+        gg.flush();
+        gg.pose().popPose();
+    }
+
     private void renderStep3(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
         String zText = formatZoom(ZOOM_LEVELS[this.zoomIdx]);
         if (this.previewUiHidden) {
@@ -1349,7 +1810,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         final int topH = 26;
         final int topY = 4;
         final String gLine1 = this.font.plainSubstrByWidth(
-                Component.translatable("screen.asyncwarp.bench.step3.guide1").getString(), this.dockW - 10);
+                Component.translatable("screen.asyncwarp.bench.step3.guide1",
+                        getCurrentDisplayStepNumber(), getTotalDisplaySteps()).getString(), this.dockW - 10);
         final String gLine2 = this.font.plainSubstrByWidth(
                 Component.translatable("screen.asyncwarp.bench.step3.guide2").getString(), this.dockW - 10);
 
@@ -1437,7 +1899,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         final int topH = 26;
         final int topY = 4;
         final String gLine1 = this.font.plainSubstrByWidth(
-                Component.translatable("screen.asyncwarp.bench.step_os.guide1").getString(), this.dockW - 10);
+                Component.translatable("screen.asyncwarp.bench.step_os.guide1",
+                        getCurrentDisplayStepNumber(), getTotalDisplaySteps()).getString(), this.dockW - 10);
         final String gLine2 = this.font.plainSubstrByWidth(
                 Component.translatable("screen.asyncwarp.bench.step_os.guide2").getString(), this.dockW - 10);
 
@@ -1539,7 +2002,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         final int topH = 26;
         final int topY = 4;
         final String gLine1 = this.font.plainSubstrByWidth(
-                Component.translatable("screen.asyncwarp.bench.step_mb.guide1").getString(), this.dockW - 10);
+                Component.translatable("screen.asyncwarp.bench.step_mb.guide1",
+                        getCurrentDisplayStepNumber(), getTotalDisplaySteps()).getString(), this.dockW - 10);
         final String gLine2 = this.font.plainSubstrByWidth(
                 Component.translatable("screen.asyncwarp.bench.step_mb.guide2").getString(), this.dockW - 10);
 
@@ -1619,7 +2083,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             }
             // Pass 2: Text
             gg.drawCenteredString(this.font,
-                    Component.translatable("screen.asyncwarp.bench.step4.title"),
+                    Component.translatable("screen.asyncwarp.bench.step4.title",
+                            getCurrentDisplayStepNumber(), getTotalDisplaySteps()),
                     this.panelX + this.panelW / 2, this.panelY + 8, COL_WHITE);
             gg.drawString(this.font, status, this.panelX + 10, this.panelY + 21, failed ? COL_RED : COL_YELLOW, true);
             gg.drawCenteredString(this.font, pctText, barX + barW / 2, barY + 1, COL_WHITE);
@@ -1655,7 +2120,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         drawVanillaPanel(gg, this.panelX, this.panelY, this.panelW, this.panelH, 0x45000000);
 
         gg.drawCenteredString(this.font,
-                Component.translatable("screen.asyncwarp.bench.step5.title"),
+                Component.translatable("screen.asyncwarp.bench.step5.title",
+                        getCurrentDisplayStepNumber(), getTotalDisplaySteps()),
                 this.panelX + this.panelW / 2, this.panelY + 8, COL_WHITE);
 
         final CombinedRecommendation rec = this.session.getCombinedRecommendation();
@@ -1718,6 +2184,44 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             final String mbLine = mbPct > 0
                     ? Component.translatable("screen.asyncwarp.bench.step5.motion_blur_on", mbPct).getString()
                     : Component.translatable("screen.asyncwarp.bench.step5.motion_blur_off").getString();
+
+            final List<FormattedCharSequence> conflictSummaryLines;
+            final int conflictSummaryCol;
+            if (this.session.isUseShaders() && this.session.isConflictsStepCompleted()) {
+                List<DetectedConflict> closed = this.session.getAppliedClosedConflicts();
+                List<DetectedConflict> kept = this.session.getKeptActiveConflicts();
+                Set<String> closedNames = new LinkedHashSet<>();
+                for (DetectedConflict dc : closed) {
+                    closedNames.add(Component.translatable(dc.category().nameKey).getString());
+                }
+                Set<String> keptNames = new LinkedHashSet<>();
+                for (DetectedConflict dc : kept) {
+                    keptNames.add(Component.translatable(dc.category().nameKey).getString());
+                }
+                String cStr;
+                if (!closedNames.isEmpty() && keptNames.isEmpty()) {
+                    cStr = Component.translatable("screen.asyncwarp.bench.step5.conflicts_closed",
+                            String.join("、", closedNames)).getString();
+                    conflictSummaryCol = COL_GREEN;
+                } else if (closedNames.isEmpty() && !keptNames.isEmpty()) {
+                    cStr = Component.translatable("screen.asyncwarp.bench.step5.conflicts_kept",
+                            String.join("、", keptNames)).getString();
+                    conflictSummaryCol = COL_YELLOW;
+                } else if (!closedNames.isEmpty()) {
+                    cStr = Component.translatable("screen.asyncwarp.bench.step5.conflicts_mixed",
+                            closed.size(), String.join("、", keptNames)).getString();
+                    conflictSummaryCol = COL_YELLOW;
+                } else {
+                    cStr = Component.translatable("screen.asyncwarp.bench.step5.conflicts_none").getString();
+                    conflictSummaryCol = COL_GRAY;
+                }
+                conflictSummaryLines = this.font.split(Component.literal(cStr), contentW);
+            } else {
+                conflictSummaryLines = List.of();
+                conflictSummaryCol = COL_GRAY;
+            }
+            final int conflictSummaryH = conflictSummaryLines.isEmpty() ? 0 : (conflictSummaryLines.size() * 9 + 3);
+
             final String vsyncNote = Component.translatable("screen.asyncwarp.bench.step5.vsync_note", hz).getString();
             final String capNote = hasVanillaCap
                     ? Component.translatable("screen.asyncwarp.bench.step5.vanilla_cap_note", vanillaCap).getString()
@@ -1735,7 +2239,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             final int headerLinesH = (showStrategyBar
                     ? (11 + stratProLines.size() * 9 + stratConLines.size() * 9 + 3)
                     : 0)
-                    + 46 + (capNote != null ? 10 : 0);
+                    + 46 + conflictSummaryH + (capNote != null ? 10 : 0);
 
             gg.drawManaged(() -> {
                 // Pass 1: All table header & row background fills
@@ -1769,6 +2273,13 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                 ty += 11;
                 gg.drawString(this.font, "§d" + mbLine, contentX, ty, COL_TEXT, true);
                 ty += 11;
+                if (!conflictSummaryLines.isEmpty()) {
+                    for (FormattedCharSequence line : conflictSummaryLines) {
+                        gg.drawString(this.font, line, contentX, ty, conflictSummaryCol, true);
+                        ty += 9;
+                    }
+                    ty += 3;
+                }
                 gg.drawString(this.font, vsyncNote, contentX, ty, COL_GRAY, true);
                 ty += 13;
                 if (capNote != null) {
@@ -1980,13 +2491,42 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             }
             return true;
         }
+        if (this.step == Step.SHADER_CONFLICTS && this.confirmingKeepConflicts) {
+            if (this.keepModalBackBtn != null && this.keepModalBackBtn.mouseClicked(mouseX, mouseY, button)) {
+                return true;
+            }
+            if (this.keepModalConfirmBtn != null && this.keepModalConfirmBtn.mouseClicked(mouseX, mouseY, button)) {
+                return true;
+            }
+            return true;
+        }
+        if (this.step == Step.SHADER_CONFLICTS && this.conflictPendingApply) {
+            return true;
+        }
+        if (this.step == Step.SHADER_CONFLICTS && button == 0) {
+            ScanReport report = this.session.getConflictScanReport();
+            List<DetectedConflict> active = report != null ? report.activeConflicts() : List.of();
+            int rightPad = getConflictMaxScroll() > 0 ? 8 : 1;
+            if (!active.isEmpty()
+                    && mouseX >= this.conflictListX + 1 && mouseX < this.conflictListX + this.conflictListW - rightPad
+                    && mouseY >= this.conflictListY + 1 && mouseY < this.conflictListY + this.conflictListH - 1) {
+                int idx = (int) ((mouseY - this.conflictListY - 2 + this.conflictScroll) / CONFLICT_ROW_H);
+                if (idx >= 0 && idx < active.size()) {
+                    this.session.toggleConflictOption(active.get(idx).optionKey());
+                    updateConflictApplyButtonLabel();
+                    return true;
+                }
+            }
+        }
         if (this.step == Step.SELECT_SHADER && !this.step2PendingLoad && button == 0) {
             if (!this.shaderPacks.isEmpty()
                     && mouseX >= this.shaderListX + 1 && mouseX < this.shaderListX + this.shaderListW - 8
                     && mouseY >= this.shaderListY + 1 && mouseY < this.shaderListY + this.shaderListH - 1) {
                 int idx = (int) ((mouseY - this.shaderListY - 2 + this.shaderScroll) / SHADER_ROW_H);
                 if (idx >= 0 && idx < this.shaderPacks.size()) {
-                    this.session.setSelectedShaderPack(this.shaderPacks.get(idx));
+                    String picked = this.shaderPacks.get(idx);
+                    this.session.invalidateConflictScanIfPackChanged(picked);
+                    this.session.setSelectedShaderPack(picked);
                     rebuildStepWidgets();
                     return true;
                 }
@@ -2024,6 +2564,9 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
+        if (this.step == Step.SHADER_CONFLICTS && (this.confirmingKeepConflicts || this.conflictPendingApply)) {
+            return true;
+        }
         if (this.step == Step.RESULT && this.confirmingDiscard) {
             return true;
         }
@@ -2047,6 +2590,9 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
 
     @Override
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        if (this.step == Step.SHADER_CONFLICTS && (this.confirmingKeepConflicts || this.conflictPendingApply)) {
+            return true;
+        }
         if (this.step == Step.RESULT && this.confirmingDiscard) {
             return true;
         }
@@ -2069,6 +2615,16 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             }
             return true;
         }
+        if (this.step == Step.SHADER_CONFLICTS) {
+            if (this.confirmingKeepConflicts || this.conflictPendingApply) {
+                return true;
+            }
+            int max = getConflictMaxScroll();
+            if (max > 0) {
+                this.conflictScroll = Mth.clamp(this.conflictScroll - scrollY * 18.0, 0.0, max);
+                return true;
+            }
+        }
         if (this.step == Step.SELECT_SHADER) {
             int max = getShaderMaxScroll();
             if (max > 0) {
@@ -2087,6 +2643,15 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (this.step == Step.SHADER_CONFLICTS && this.confirmingKeepConflicts) {
+            if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                this.confirmingKeepConflicts = false;
+            }
+            return true;
+        }
+        if (this.step == Step.SHADER_CONFLICTS && this.conflictPendingApply) {
+            return true;
+        }
         if (this.step == Step.RESULT && this.confirmingDiscard) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
                 this.confirmingDiscard = false;

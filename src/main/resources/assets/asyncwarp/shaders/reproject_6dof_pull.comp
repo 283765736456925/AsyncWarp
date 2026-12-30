@@ -10,7 +10,7 @@ layout(set = 0, binding = 3, r32f) writeonly uniform image2D uDstDepth;
 
 layout(push_constant) uniform PullPush {
     ivec4 dims; // x=srcW, y=srcH, z=dstW, w=dstH
-    int flags;  // bit0: shader-aware level-0 boundary erosion (reject TAA/FXAA/Bloom-polluted hole/occluder rims)
+    int flags;  // bit0: shader-aware level-0 boundary erosion; bits 8..15: pyramid level (0..N)
 } pc;
 
 void main() {
@@ -24,12 +24,14 @@ void main() {
     }
 
     bool shaderErode = ((pc.flags & 1) != 0);
+    int pyrLevel = (pc.flags >> 8) & 0xFF;
     ivec2 maxSrc = ivec2(srcW - 1, srcH - 1);
     ivec2 base = dstPx * 2;
     vec4 colors[4];
     float depths[4];
-    float boundaryFactor[4];
     float maxDepth = 0.0;
+    float minValidDepth = 1e30;
+    float minCenterAlpha = 1.0;
     float maxAlpha = 0.0;
     int validCount = 0;
     bool hasClean = false;
@@ -42,34 +44,14 @@ void main() {
             float z = texelFetch(uSrcDepth, sp, 0).r;
             colors[idx] = c;
             depths[idx] = z;
-            boundaryFactor[idx] = 1.0;
+            minCenterAlpha = min(minCenterAlpha, c.a);
 
             if (c.a > 0.001) {
-                bool clean = (c.a >= 0.5);
-                if (shaderErode && clean) {
-                    // Demote 1px pixels directly adjacent to a disocclusion hole or a much closer foreground occluder,
-                    // since Iris TAA/FXAA/Bloom often bleeds foreground/ghosting color into that 1px border.
-                    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-                    float fgThresh = z * 0.85 - 0.15;
-                    for (int k = 0; k < 4; k++) {
-                        ivec2 np = clamp(sp + offs[k], ivec2(0), maxSrc);
-                        float na = texelFetch(uSrcColor, np, 0).a;
-                        if (na < 0.5) {
-                            clean = false;
-                            break;
-                        }
-                        float nz = texelFetch(uSrcDepth, np, 0).r;
-                        if (nz > 0.0 && nz < fgThresh) {
-                            clean = false;
-                            break;
-                        }
-                    }
-                    if (!clean) {
-                        boundaryFactor[idx] = 0.06;
-                    }
-                }
-                if (clean) {
+                if (c.a >= 0.5) {
                     hasClean = true;
+                }
+                if (z > 0.0) {
+                    minValidDepth = min(minValidDepth, z);
                 }
                 maxDepth = max(maxDepth, z);
                 maxAlpha = max(maxAlpha, c.a);
@@ -84,30 +66,73 @@ void main() {
         return;
     }
 
+    if (shaderErode && hasClean) {
+        bool cellHasHole = (validCount < 4) || (minCenterAlpha < 0.5);
+        if (cellHasHole) {
+            hasClean = false;
+        } else {
+            vec2 invSrc = 1.0 / vec2(float(srcW), float(srcH));
+            vec2 bUv = vec2(base) * invSrc;
+            vec4 aL = textureGather(uSrcColor, bUv + vec2(-1.0,  1.0) * invSrc, 3);
+            vec4 aR = textureGather(uSrcColor, bUv + vec2( 3.0,  1.0) * invSrc, 3);
+            vec4 aB = textureGather(uSrcColor, bUv + vec2( 1.0, -1.0) * invSrc, 3);
+            vec4 aT = textureGather(uSrcColor, bUv + vec2( 1.0,  3.0) * invSrc, 3);
+            vec4 aM = min(min(aL, aR), min(aB, aT));
+            bool nearHole = (min(min(aM.x, aM.y), min(aM.z, aM.w)) < 0.5);
+            if (nearHole) {
+                hasClean = false;
+            } else {
+                float fgThresh = maxDepth * 0.80 - 0.25;
+                if (minValidDepth < fgThresh) {
+                    hasClean = false;
+                } else {
+                    vec4 zL = textureGather(uSrcDepth, bUv + vec2(-1.0,  1.0) * invSrc, 0);
+                    vec4 zR = textureGather(uSrcDepth, bUv + vec2( 3.0,  1.0) * invSrc, 0);
+                    vec4 zB = textureGather(uSrcDepth, bUv + vec2( 1.0, -1.0) * invSrc, 0);
+                    vec4 zT = textureGather(uSrcDepth, bUv + vec2( 1.0,  3.0) * invSrc, 0);
+                    vec4 zM = min(min(zL, zR), min(zB, zT));
+                    float zMinNb = min(min(zM.x, zM.y), min(zM.z, zM.w));
+                    if (zMinNb > 0.0 && zMinNb < fgThresh) {
+                        hasClean = false;
+                    }
+                }
+            }
+        }
+    }
+
     // Cap effective depth at 20 blocks for weighting so near foreground pillars (z~2) are still
-    // strongly rejected, while infinite sky (z=farPlane) never crushes distant grass/terrain downward across the horizon!
+    // strongly rejected on fine levels, while decaying far-depth bias on coarse levels prevents
+    // distant sky from flooding large disocclusion/border regions down across the ground.
     const float BG_DEPTH_CAP = 20.0;
+    float pullK = (pyrLevel <= 2) ? 10.0
+                : (pyrLevel == 3) ? 6.5
+                : (pyrLevel == 4) ? 3.0
+                : (pyrLevel == 5) ? 1.0
+                : 0.0;
     float maxEffZ = min(maxDepth, BG_DEPTH_CAP);
     vec3 sumRgb = vec3(0.0);
+    float sumZ = 0.0;
     float sumW = 0.0;
     float denom = max(maxEffZ, 0.25);
     for (int i = 0; i < 4; i++) {
         if (colors[i].a > 0.001) {
             float effZ = min(depths[i], BG_DEPTH_CAP);
             float relDiff = max(0.0, maxEffZ - effZ) / denom;
-            float w = colors[i].a * boundaryFactor[i] * exp(-10.0 * relDiff);
+            float w = colors[i].a * exp(-pullK * relDiff);
             sumRgb += (colors[i].rgb / colors[i].a) * w;
+            sumZ += depths[i] * w;
             sumW += w;
         }
     }
 
     if (sumW > 1e-6) {
-        // Low confidence (0.08 < 0.5) when a cell contains ONLY boundary-contaminated pixels,
-        // so coarser levels outweigh it >12x and push.comp mode 0 cleanly replaces it with interior background.
-        float outConf = hasClean ? 1.0 : (shaderErode ? 0.08 : maxAlpha);
+        // Low confidence (0.05 < 0.5) when a cell contains ONLY boundary-contaminated pixels,
+        // so coarser levels outweigh it >19x and push.comp mode 0 cleanly replaces it with interior background.
+        float outConf = hasClean ? 1.0 : (shaderErode ? 0.05 : maxAlpha);
         vec3 avgRgb = sumRgb / sumW;
+        float avgZ = sumZ / sumW;
         imageStore(uDstColor, dstPx, vec4(avgRgb * outConf, outConf));
-        imageStore(uDstDepth, dstPx, vec4(maxDepth, 0.0, 0.0, 0.0));
+        imageStore(uDstDepth, dstPx, vec4(avgZ, 0.0, 0.0, 0.0));
     } else {
         imageStore(uDstColor, dstPx, vec4(0.0, 0.0, 0.0, 0.0));
         imageStore(uDstDepth, dstPx, vec4(0.0, 0.0, 0.0, 0.0));

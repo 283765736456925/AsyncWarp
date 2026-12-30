@@ -5,6 +5,7 @@ import com.fpsgogogo.asyncwarp.benchmark.VramSnapshot;
 import com.fpsgogogo.asyncwarp.compat.IrisCompat;
 import com.fpsgogogo.asyncwarp.compat.IrisHandExtractor;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
+import com.fpsgogogo.asyncwarp.input.MovementInputProbe;
 import com.fpsgogogo.asyncwarp.input.RawInputMouseTracker;
 import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
 import com.fpsgogogo.asyncwarp.vulkan.VulkanWarpRenderer;
@@ -68,6 +69,7 @@ public final class AsyncWarpController {
     private FrameMailbox mailbox;
     private VulkanWarpRenderer vulkanRenderer;
     private final CameraTrajectoryTracker trajectoryTracker = new CameraTrajectoryTracker();
+    private final MovementInputProbe movementProbe = new MovementInputProbe();
 
     // Split render targets (RenderThread only)
     private OverscanWorldTarget worldTarget;
@@ -527,6 +529,8 @@ public final class AsyncWarpController {
             rawInput = new RawInputMouseTracker(LOG);
             rawInput.start();
             mailbox = new FrameMailbox(LOG);
+            trajectoryTracker.setMovementProbe(movementProbe);
+            movementProbe.syncBindingsFromMinecraft(mc);
 
             vulkanRenderer = new VulkanWarpRenderer(
                     overlayWindow.getHInstance(),
@@ -539,6 +543,7 @@ public final class AsyncWarpController {
                     gameDir,
                     LOG
             );
+            vulkanRenderer.setMovementProbe(movementProbe);
             if (!vulkanRenderer.startAndAwaitDevice()) {
                 LOG.error("[AsyncWarp] VulkanWarpRenderer failed to start; cleaning up and falling back to vanilla GL.");
                 shutdownOnRenderThread();
@@ -576,6 +581,7 @@ public final class AsyncWarpController {
     }
 
     public void onClientTickPost(Minecraft mc) {
+        movementProbe.syncBindingsFromMinecraft(mc);
         trajectoryTracker.onClientTick(mc);
     }
 
@@ -1109,9 +1115,12 @@ public final class AsyncWarpController {
 
         // Detect Alt-Tab window focus regain -> reclaim WM_INPUT in case GLFW took it back on focus
         boolean isActive = mc.isWindowActive();
-        if (isActive && !wasWindowActive && mc.mouseHandler.isMouseGrabbed() && cfg.isEnabled()) {
-            rawInput.reclaimAfterGrab();
-            trajectoryTracker.bumpContinuityEpoch();
+        if (isActive && !wasWindowActive) {
+            movementProbe.resetState();
+            if (mc.mouseHandler.isMouseGrabbed() && cfg.isEnabled()) {
+                rawInput.reclaimAfterGrab();
+                trajectoryTracker.bumpContinuityEpoch();
+            }
         }
         wasWindowActive = isActive;
 

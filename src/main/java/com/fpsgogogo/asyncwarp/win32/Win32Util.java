@@ -3,6 +3,7 @@ package com.fpsgogogo.asyncwarp.win32;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.windows.User32;
 import org.lwjgl.system.windows.WinBase;
 
 /**
@@ -20,6 +21,7 @@ public final class Win32Util {
     private static final long FN_TIME_BEGIN_PERIOD = WINMM != 0 ? WinBase.GetProcAddress(WINMM, "timeBeginPeriod") : 0L;
     private static final long FN_TIME_END_PERIOD = WINMM != 0 ? WinBase.GetProcAddress(WINMM, "timeEndPeriod") : 0L;
     private static final long FN_GET_CURSOR_POS = USER32 != 0 ? WinBase.GetProcAddress(USER32, "GetCursorPos") : 0L;
+    private static final long FN_MAP_VIRTUAL_KEY_W = USER32 != 0 ? WinBase.GetProcAddress(USER32, "MapVirtualKeyW") : 0L;
 
     public static final long HWND_MESSAGE = -3L;
     public static final int WM_INPUT = 0x00FF;
@@ -29,6 +31,7 @@ public final class Win32Util {
     public static final int RIDEV_REMOVE = 0x00000001;
     public static final int RIM_TYPEMOUSE = 0;
     public static final int MOUSE_MOVE_ABSOLUTE = 0x0001;
+    public static final int MAPVK_VSC_TO_VK_EX = 3;
 
     private Win32Util() {
     }
@@ -84,5 +87,23 @@ public final class Win32Util {
             }
             return ok;
         }
+    }
+
+    public static boolean isWin32KeyProbeSupported() {
+        return USER32 != 0L;
+    }
+
+    public static boolean isVirtualKeyDown(int vk) {
+        if (vk <= 0 || vk >= 256 || USER32 == 0L) {
+            return false;
+        }
+        return (User32.GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    public static int mapScancodeToVk(int scancode) {
+        if (scancode <= 0 || FN_MAP_VIRTUAL_KEY_W == 0L) {
+            return 0;
+        }
+        return JNI.callI(scancode, MAPVK_VSC_TO_VK_EX, FN_MAP_VIRTUAL_KEY_W);
     }
 }

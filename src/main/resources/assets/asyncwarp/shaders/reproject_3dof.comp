@@ -318,37 +318,29 @@ void main() {
         vec3 dirSrc = mat3(ubo.curToSrc) * rayDir;
         vec4 clipSrc = ubo.worldProj * vec4(dirSrc, 0.0);
 
-        if (clipSrc.w > 1e-5) {
+        if (clipSrc.w > 1e-5 && abs(clipSrc.x) <= clipSrc.w && abs(clipSrc.y) <= clipSrc.w) {
             vec2 uvGl = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
-            if (uvGl.x >= 0.0 && uvGl.x <= 1.0 && uvGl.y >= 0.0 && uvGl.y <= 1.0) {
-                if (isDownscaled) {
-                    worldRgb = sampleUpscaledDepthAware(
-                            uWorldColor, uWorldDepth, uvGl, ubo.depthProj.x, ubo.depthProj.y, upscaleMode);
-                } else {
-                    worldRgb = texture(uWorldColor, uvGl).rgb;
-                }
+            if (isDownscaled) {
+                worldRgb = sampleUpscaledDepthAware(
+                        uWorldColor, uWorldDepth, uvGl, ubo.depthProj.x, ubo.depthProj.y, upscaleMode);
             } else {
-                // Fast-turn out-of-bounds: extend nearest adjacent boundary block/sky color softly
-                vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
-                vec2 margin = 2.5 * invSize;
-                vec2 uvClamped = clamp(uvGl, margin, vec2(1.0) - margin);
-                bool horizOob = (uvGl.x < 0.0 || uvGl.x > 1.0);
-                vec2 stepUv = horizOob ? vec2(0.0, 2.0 * invSize.y) : vec2(2.0 * invSize.x, 0.0);
-                worldRgb = 0.12 * texture(uWorldColor, clamp(uvClamped - 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb
-                         + 0.22 * texture(uWorldColor, clamp(uvClamped - 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
-                         + 0.32 * texture(uWorldColor, uvClamped).rgb
-                         + 0.22 * texture(uWorldColor, clamp(uvClamped + 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
-                         + 0.12 * texture(uWorldColor, clamp(uvClamped + 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb;
+                worldRgb = texture(uWorldColor, uvGl).rgb;
             }
         } else {
-            float xyLen = max(length(dirSrc.xy), 1e-3);
-            vec4 cFb = ubo.worldProj * vec4(dirSrc.xy, -0.05 * xyLen, 0.0);
-            if (cFb.w > 1e-5) {
-                vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
-                vec2 margin = 2.5 * invSize;
-                vec2 uvClamped = clamp((cFb.xy / cFb.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
-                worldRgb = texture(uWorldColor, uvClamped).rgb;
-            }
+            // Fast-turn out-of-bounds (including w <= 0 behind-plane rays):
+            // Singularity-free L-infinity box projection onto the [-1, 1]^2 perimeter
+            vec2 invSize = 1.0 / max(ubo.dims.zw, vec2(1.0));
+            vec2 margin = 2.5 * invSize;
+            float maxAbs = max(abs(clipSrc.x), abs(clipSrc.y));
+            vec2 uvEdge = (maxAbs > 1e-6) ? ((clipSrc.xy / maxAbs) * 0.5 + 0.5) : vec2(0.0, 0.5);
+            vec2 uvClamped = clamp(uvEdge, margin, vec2(1.0) - margin);
+            bool horizOob = (maxAbs <= 1e-6) || (abs(clipSrc.x) >= abs(clipSrc.y));
+            vec2 stepUv = horizOob ? vec2(0.0, 2.0 * invSize.y) : vec2(2.0 * invSize.x, 0.0);
+            worldRgb = 0.12 * texture(uWorldColor, clamp(uvClamped - 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb
+                     + 0.22 * texture(uWorldColor, clamp(uvClamped - 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
+                     + 0.32 * texture(uWorldColor, uvClamped).rgb
+                     + 0.22 * texture(uWorldColor, clamp(uvClamped + 1.0 * stepUv, margin, vec2(1.0) - margin)).rgb
+                     + 0.12 * texture(uWorldColor, clamp(uvClamped + 2.0 * stepUv, margin, vec2(1.0) - margin)).rgb;
         }
     }
 

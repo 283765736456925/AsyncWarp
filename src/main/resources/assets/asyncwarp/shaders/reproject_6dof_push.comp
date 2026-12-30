@@ -54,20 +54,21 @@ vec3 sampleFallback3DoF(ivec2 px, int dstW, int dstH) {
     vec2 margin = 2.5 * invSize;
     vec2 uvFallback = vec2(0.5);
 
-    if (clipSrc.w > 1e-5) {
+    if (clipSrc.w > 1e-5 && abs(clipSrc.x) <= clipSrc.w && abs(clipSrc.y) <= clipSrc.w) {
         uvFallback = clamp((clipSrc.xy / clipSrc.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
     } else {
-        float xyLen = max(length(dirSrc.xy), 1e-3);
-        vec4 cFb = ubo.worldProj * vec4(dirSrc.xy, -0.05 * xyLen, 0.0);
-        if (cFb.w > 1e-5) {
-            uvFallback = clamp((cFb.xy / cFb.w) * 0.5 + 0.5, margin, vec2(1.0) - margin);
+        float maxAbs = max(abs(clipSrc.x), abs(clipSrc.y));
+        if (maxAbs > 1e-6) {
+            uvFallback = clamp((clipSrc.xy / maxAbs) * 0.5 + 0.5, margin, vec2(1.0) - margin);
+        } else {
+            uvFallback = vec2(margin.x, 0.5);
         }
     }
     return texture(uCurWorldColor, uvFallback).rgb;
 }
 
 // 4-tap depth-aware background-weighted filter: eliminates foreground dark halos around silhouettes!
-bool sampleBackgroundFiltered(vec2 uv, out vec3 outRgb, out float outDepth) {
+bool sampleBackgroundFiltered(vec2 uv, float scale, out vec3 outRgb, out float outDepth) {
     ivec2 cSize = textureSize(uCoarseColor, 0);
     vec2 fc = uv * vec2(cSize) - 0.5;
     ivec2 c0 = ivec2(floor(fc));
@@ -101,23 +102,31 @@ bool sampleBackgroundFiltered(vec2 uv, out vec3 outRgb, out float outDepth) {
     }
 
     const float BG_DEPTH_CAP = 20.0;
+    float pushK = (scale <= 4.5) ? 12.0
+                : (scale <= 9.0) ? 8.0
+                : (scale <= 18.0) ? 4.0
+                : (scale <= 36.0) ? 1.5
+                : 0.0;
+    float bwFloor = (scale >= 16.0) ? 1e-4 : 0.02;
     float maxEffZ = min(maxZ, BG_DEPTH_CAP);
     vec3 sumRgb = vec3(0.0);
+    float sumZ = 0.0;
     float sumW = 0.0;
     float denom = max(maxEffZ, 0.25);
     for (int i = 0; i < 4; i++) {
         if (cols[i].a > 0.001) {
             float effZ = min(deps[i], BG_DEPTH_CAP);
             float relDiff = max(0.0, maxEffZ - effZ) / denom;
-            float w = max(bw[i], 0.02) * cols[i].a * exp(-12.0 * relDiff);
+            float w = max(bw[i], bwFloor) * cols[i].a * exp(-pushK * relDiff);
             sumRgb += (cols[i].rgb / cols[i].a) * w;
+            sumZ += deps[i] * w;
             sumW += w;
         }
     }
 
     if (sumW > 1e-6) {
         outRgb = sumRgb / sumW;
-        outDepth = maxZ;
+        outDepth = sumZ / sumW;
         return true;
     }
     outRgb = vec3(0.0);
@@ -135,6 +144,7 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(float(dstW), float(dstH));
+    float scale = ubo.dims.x / float(max(dstW, 1));
 
     // Mode 0: Intermediate pyramid level push (fill holes in uFinePyrColor/Depth using depth-aware coarse filter)
     if (mode == 0) {
@@ -142,7 +152,7 @@ void main() {
         if (fine.a < 0.5) {
             vec3 fillRgb;
             float fillZ;
-            if (sampleBackgroundFiltered(uv, fillRgb, fillZ)) {
+            if (sampleBackgroundFiltered(uv, scale, fillRgb, fillZ)) {
                 imageStore(uFinePyrColor, px, vec4(fillRgb, 1.0));
                 imageStore(uFinePyrDepth, px, vec4(fillZ, 0.0, 0.0, 0.0));
             }
@@ -185,8 +195,11 @@ void main() {
                 const float CRACK_BG_CAP = 20.0;
                 float eUp = min(zUp, CRACK_BG_CAP);
                 float eDn = min(zDn, CRACK_BG_CAP);
+                bool skyUp = (zUp >= ubo.params.w * 0.9);
+                bool skyDn = (zDn >= ubo.params.w * 0.9);
                 // Only treat as continuous thin crack when neither side is a close foreground occluder against sky
-                if (min(eUp, eDn) >= 4.0 && abs(eUp - eDn) <= 0.35 * max(eUp, eDn) + 1.5) {
+                // and both sides agree on sky vs distant solid (prevents distant buildings bleeding into sky holes)
+                if (skyUp == skyDn && min(eUp, eDn) >= 4.0 && abs(eUp - eDn) <= 0.35 * max(eUp, eDn) + 1.5) {
                     float wUp = (zUp >= zDn) ? 0.6 : 0.4;
                     worldRgb = mix(sDn.rgb, sUp.rgb, wUp);
                     filledThinCrack = true;
@@ -196,7 +209,7 @@ void main() {
             if (!filledThinCrack) {
                 vec3 ppRgb = vec3(0.0);
                 float ppZ = 0.0;
-                bool hasPp = sampleBackgroundFiltered(uv, ppRgb, ppZ);
+                bool hasPp = sampleBackgroundFiltered(uv, scale, ppRgb, ppZ);
                 worldRgb = hasPp ? ppRgb : sampleFallback3DoF(px, dstW, dstH);
 
                 // Targeted sky-below-horizon guard ONLY:

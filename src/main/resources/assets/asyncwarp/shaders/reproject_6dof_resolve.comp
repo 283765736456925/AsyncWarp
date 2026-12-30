@@ -237,16 +237,96 @@ bool isHandSentinelFootprint(sampler2D depthTex, vec2 uv) {
     return min(min(d0, d1), min(d2, d3)) <= 1e-5;
 }
 
-bool isPureSkyTexel(sampler2D depthTex, ivec2 p, ivec2 maxPx) {
-    if (texelFetch(depthTex, p, 0).r < 0.99999) return false;
-    ivec2 pL = clamp(p + ivec2(-1, 0), ivec2(0), maxPx);
-    ivec2 pR = clamp(p + ivec2( 1, 0), ivec2(0), maxPx);
-    ivec2 pD = clamp(p + ivec2(0, -1), ivec2(0), maxPx);
-    ivec2 pU = clamp(p + ivec2(0,  1), ivec2(0), maxPx);
-    return texelFetch(depthTex, pL, 0).r >= 0.99999
-        && texelFetch(depthTex, pR, 0).r >= 0.99999
-        && texelFetch(depthTex, pD, 0).r >= 0.99999
-        && texelFetch(depthTex, pU, 0).r >= 0.99999;
+bool isShaderCleanSky6x6(sampler2D depthTex, ivec2 c0, vec2 invSize) {
+    vec2 base = vec2(c0) * invSize;
+    vec4 g0 = textureGather(depthTex, base + vec2(-1.0, -1.0) * invSize, 0);
+    vec4 g1 = textureGather(depthTex, base + vec2( 1.0, -1.0) * invSize, 0);
+    vec4 g2 = textureGather(depthTex, base + vec2( 3.0, -1.0) * invSize, 0);
+    vec4 g3 = textureGather(depthTex, base + vec2(-1.0,  1.0) * invSize, 0);
+    vec4 g4 = textureGather(depthTex, base + vec2( 3.0,  1.0) * invSize, 0);
+    vec4 g5 = textureGather(depthTex, base + vec2(-1.0,  3.0) * invSize, 0);
+    vec4 g6 = textureGather(depthTex, base + vec2( 1.0,  3.0) * invSize, 0);
+    vec4 g7 = textureGather(depthTex, base + vec2( 3.0,  3.0) * invSize, 0);
+    vec4 mA = min(min(g0, g1), min(g2, g3));
+    vec4 mB = min(min(g4, g5), min(g6, g7));
+    vec4 m4 = min(mA, mB);
+    return min(min(m4.x, m4.y), min(m4.z, m4.w)) >= 0.99999;
+}
+
+bool hasNearbyForegroundOccluder(
+    sampler2D depthTex,
+    ivec2 c0,
+    vec2 invSize,
+    float zExpected,
+    float p22,
+    float p32
+) {
+    if (zExpected < 0.8) {
+        return false;
+    }
+    float dCur = linearZToRaw(zExpected, p22, p32);
+    float zFgMax = max(0.05, zExpected * 0.72 - 0.35);
+    float dFgThresh = linearZToRaw(zFgMax, p22, p32);
+
+    // 4 cross textureGather calls covering {-2,-1}x{0,+1}, {+2,+3}x{0,+1}, {0,+1}x{-2,-1}, {0,+1}x{+2,+3}
+    // (every horizontal, vertical, and diagonal edge within 2.5-3px crosses these 16 texels)
+    vec2 base = vec2(c0) * invSize;
+    vec4 gL = textureGather(depthTex, base + vec2(-1.0,  1.0) * invSize, 0);
+    vec4 gR = textureGather(depthTex, base + vec2( 3.0,  1.0) * invSize, 0);
+    vec4 gB = textureGather(depthTex, base + vec2( 1.0, -1.0) * invSize, 0);
+    vec4 gT = textureGather(depthTex, base + vec2( 1.0,  3.0) * invSize, 0);
+
+    vec4 m4 = min(min(gL, gR), min(gB, gT));
+    float dMin = min(min(m4.x, m4.y), min(m4.z, m4.w));
+    if (dMin >= dFgThresh) {
+        return false;
+    }
+    if (dMin <= 1e-5) {
+        return true;
+    }
+
+    // Rare (<3% of pixels): verify depth discontinuity against opposite quad already in registers
+    float dGap = max(dCur - dFgThresh, 1e-6);
+    float dSteepThresh = linearZToRaw(max(0.05, zExpected * 0.62 - 0.35), p22, p32);
+
+    float minL = min(min(gL.x, gL.y), min(gL.z, gL.w));
+    float maxL = max(max(gL.x, gL.y), max(gL.z, gL.w));
+    float minR = min(min(gR.x, gR.y), min(gR.z, gR.w));
+    float maxR = max(max(gR.x, gR.y), max(gR.z, gR.w));
+    float minB = min(min(gB.x, gB.y), min(gB.z, gB.w));
+    float maxB = max(max(gB.x, gB.y), max(gB.z, gB.w));
+    float minT = min(min(gT.x, gT.y), min(gT.z, gT.w));
+    float maxT = max(max(gT.x, gT.y), max(gT.z, gT.w));
+
+    if (minL < dFgThresh) {
+        if (maxR < 0.99999 && minR > 1e-5) {
+            if (minL < min(dFgThresh, 2.0 * dCur - maxR - 0.5 * dGap)) return true;
+        } else if (minL < dSteepThresh) {
+            return true;
+        }
+    }
+    if (minR < dFgThresh) {
+        if (maxL < 0.99999 && minL > 1e-5) {
+            if (minR < min(dFgThresh, 2.0 * dCur - maxL - 0.5 * dGap)) return true;
+        } else if (minR < dSteepThresh) {
+            return true;
+        }
+    }
+    if (minB < dFgThresh) {
+        if (maxT < 0.99999 && minT > 1e-5) {
+            if (minB < min(dFgThresh, 2.0 * dCur - maxT - 0.5 * dGap)) return true;
+        } else if (minB < dSteepThresh) {
+            return true;
+        }
+    }
+    if (minT < dFgThresh) {
+        if (maxB < 0.99999 && minB > 1e-5) {
+            if (minT < min(dFgThresh, 2.0 * dCur - maxB - 0.5 * dGap)) return true;
+        } else if (minT < dSteepThresh) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Shader-mode silhouette decontamination: prefers pure same-surface interior texels (1px inward from
@@ -320,8 +400,10 @@ bool tryBackwardSample(
     float p32,
     bool useSr,
     int upscaleMode,
+    out bool outOob,
     out vec3 outColor
 ) {
+    outOob = false;
     float t = (-zCur - pNear.z) / (pFar.z - pNear.z);
     vec3 pCur = mix(pNear, pFar, t);
     vec3 pSrc = (curToFrame * vec4(pCur, 1.0)).xyz;
@@ -334,6 +416,7 @@ bool tryBackwardSample(
     }
     vec2 uvSrc = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
     if (uvSrc.x < 0.0 || uvSrc.x > 1.0 || uvSrc.y < 0.0 || uvSrc.y > 1.0) {
+        outOob = true;
         return false;
     }
 
@@ -368,6 +451,11 @@ bool tryBackwardSample(
             float zAvg = 0.25 * (z0 + z1 + z2 + z3);
             if (abs(zAvg - zExpected) > tol) {
                 return false;
+            }
+            if (ubo.shaderInfo.x > 0.5 && ubo.flags.w > 0.5) {
+                if (hasNearbyForegroundOccluder(frameDepth, c0, invSize, zAvg, p22, p32)) {
+                    return false;
+                }
             }
             if (useSr) {
                 outColor = sampleUpscaledKnownDepth(
@@ -428,6 +516,14 @@ bool tryBackwardSample(
         return false;
     }
     if (ubo.shaderInfo.x > 0.5) {
+        if (ubo.flags.w > 0.5) {
+            if (zExpected >= 0.8 && dMin < linearZToRaw(max(0.05, zExpected * 0.72 - 0.35), p22, p32)) {
+                return false;
+            }
+            if (hasNearbyForegroundOccluder(frameDepth, c0, invSize, zExpected, p22, p32)) {
+                return false;
+            }
+        }
         outColor = sampleCleanSilhouetteColor(
                 frameColor, frameDepth, bestC, uvSrc * vec2(fSize), zExpected, tol, p22, p32, fSize);
     } else {
@@ -470,6 +566,22 @@ bool trySkySample(
     if (dMin <= 1e-5) {
         return false;
     }
+    ivec2 fSize = textureSize(frameDepth, 0);
+    ivec2 maxPx = fSize - ivec2(1);
+    ivec2 cNear = clamp(ivec2(uvSky * vec2(fSize)), ivec2(0), maxPx);
+
+    if (ubo.shaderInfo.x > 0.5 && ubo.flags.w > 0.5) {
+        if (dMin >= 0.99999 && isShaderCleanSky6x6(frameDepth, c0, 1.0 / vec2(fSize))) {
+            if (useSr) {
+                outColor = sampleUpscaledKnownDepth(frameColor, frameDepth, uvSky, true, 1.0, 1.0, p22, p32, upscaleMode);
+            } else {
+                outColor = texture(frameColor, uvSky).rgb;
+            }
+            return true;
+        }
+        return false;
+    }
+
     // Pure sky across all 4 taps -> keep sun/moon/clouds crisp with DG-EASU when downscaled
     if (dMin >= 0.99999) {
         if (useSr) {
@@ -480,29 +592,6 @@ bool trySkySample(
         return true;
     }
     // Mixed sky/silhouette foliage edge -> point sample nearest texel if it's truly sky
-    ivec2 fSize = textureSize(frameDepth, 0);
-    ivec2 maxPx = fSize - ivec2(1);
-    ivec2 cNear = clamp(ivec2(uvSky * vec2(fSize)), ivec2(0), maxPx);
-    if (ubo.shaderInfo.x > 0.5) {
-        // Under Iris shaders, a 1px sky texel adjacent to solid geometry is often polluted by TAA ghosting / FXAA.
-        // Prefer a pure sky texel (all 4 neighbors sky) within 2px; otherwise defer to eroded Push-Pull background fill.
-        if (isPureSkyTexel(frameDepth, cNear, maxPx)) {
-            outColor = texelFetch(frameColor, cNear, 0).rgb;
-            return true;
-        }
-        const ivec2 ring[8] = ivec2[8](
-            ivec2(0, 2), ivec2(0, -2), ivec2(-2, 0), ivec2(2, 0),
-            ivec2(-2, 2), ivec2(2, 2), ivec2(-2, -2), ivec2(2, -2)
-        );
-        for (int i = 0; i < 8; i++) {
-            ivec2 p = clamp(cNear + ring[i], ivec2(0), maxPx);
-            if (isPureSkyTexel(frameDepth, p, maxPx)) {
-                outColor = texelFetch(frameColor, p, 0).rgb;
-                return true;
-            }
-        }
-        return false;
-    }
     if (texelFetch(frameDepth, cNear, 0).r >= 0.99999) {
         outColor = texelFetch(frameColor, cNear, 0).rgb;
         return true;
@@ -593,6 +682,127 @@ bool tryPureRotationSample(
     return true;
 }
 
+vec2 walkBorderPerimeter(vec2 uv, bool onLR, float signedPx, vec2 lo, vec2 hi, vec2 invSize) {
+    if (onLR) {
+        float newY = uv.y + signedPx * invSize.y;
+        if (newY < lo.y) {
+            float rem = (lo.y - newY) * (invSize.x / invSize.y);
+            uv.y = lo.y;
+            uv.x = (uv.x < 0.5) ? min(hi.x, uv.x + rem) : max(lo.x, uv.x - rem);
+        } else if (newY > hi.y) {
+            float rem = (newY - hi.y) * (invSize.x / invSize.y);
+            uv.y = hi.y;
+            uv.x = (uv.x < 0.5) ? min(hi.x, uv.x + rem) : max(lo.x, uv.x - rem);
+        } else {
+            uv.y = newY;
+        }
+    } else {
+        float newX = uv.x + signedPx * invSize.x;
+        if (newX < lo.x) {
+            float rem = (lo.x - newX) * (invSize.y / invSize.x);
+            uv.x = lo.x;
+            uv.y = (uv.y < 0.5) ? min(hi.y, uv.y + rem) : max(lo.y, uv.y - rem);
+        } else if (newX > hi.x) {
+            float rem = (newX - hi.x) * (invSize.y / invSize.x);
+            uv.x = hi.x;
+            uv.y = (uv.y < 0.5) ? min(hi.y, uv.y + rem) : max(lo.y, uv.y - rem);
+        } else {
+            uv.x = newX;
+        }
+    }
+    return clamp(uv, lo, hi);
+}
+
+void accumulateBorderTap(
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    ivec2 fSize,
+    vec2 tapUv,
+    float baseW,
+    bool useDepthGate,
+    float zRef,
+    float p22,
+    float p32,
+    inout vec3 sumRgb,
+    inout float sumW
+) {
+    if (isHandSentinelFootprint(frameDepth, tapUv)) {
+        return;
+    }
+    float w = baseW;
+    if (useDepthGate) {
+        ivec2 tp = clamp(ivec2(tapUv * vec2(fSize)), ivec2(0), fSize - ivec2(1));
+        float dTap = texelFetch(frameDepth, tp, 0).r;
+        if (dTap <= 1e-5 || dTap >= 0.99999) {
+            return;
+        }
+        float zTap = rawToLinearZ(dTap, p22, p32);
+        float zNorm = abs(zTap - zRef) / max(0.25 * zRef + 0.35, 0.25);
+        if (zNorm > 2.5) {
+            return;
+        }
+        w *= exp(-1.5 * zNorm * zNorm);
+    }
+    sumRgb += texture(frameColor, tapUv).rgb * w;
+    sumW += w;
+}
+
+bool sampleSmoothBorderColor(
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    vec2 uvEdge,
+    bool onLR,
+    float oobRatio,
+    bool useDepthGate,
+    float zRef,
+    float p22,
+    float p32,
+    out vec3 outColor
+) {
+    ivec2 fSize = textureSize(frameColor, 0);
+    vec2 invSize = 1.0 / vec2(fSize);
+    vec2 lo = 2.5 * invSize;
+    vec2 hi = vec2(1.0) - lo;
+    vec2 uvBase = clamp(uvEdge, lo, hi);
+
+    float r = clamp(oobRatio, 0.0, 1.0);
+    float tStepPx = mix(0.4, 7.0, r * r * 0.65 + r * 0.35);
+    float inPx = mix(0.0, 5.0, smoothstep(0.08, 0.85, r));
+
+    const float w5[5] = float[5](0.10, 0.22, 0.36, 0.22, 0.10);
+    vec3 sumRgb = vec3(0.0);
+    float sumW = 0.0;
+
+    for (int i = -2; i <= 2; i++) {
+        vec2 pTap = walkBorderPerimeter(uvBase, onLR, float(i) * tStepPx, lo, hi, invSize);
+        accumulateBorderTap(frameColor, frameDepth, fSize, pTap, w5[i + 2],
+                useDepthGate, zRef, p22, p32, sumRgb, sumW);
+    }
+
+    if (inPx > 0.5) {
+        const float w3[3] = float[3](0.18, 0.28, 0.18);
+        for (int i = -1; i <= 1; i++) {
+            vec2 pTap = walkBorderPerimeter(uvBase, onLR, float(i) * tStepPx, lo, hi, invSize);
+            vec2 inDir = vec2(
+                (pTap.x <= lo.x + 1e-5) ? 1.0 : ((pTap.x >= hi.x - 1e-5) ? -1.0 : 0.0),
+                (pTap.y <= lo.y + 1e-5) ? 1.0 : ((pTap.y >= hi.y - 1e-5) ? -1.0 : 0.0)
+            );
+            float inLen = length(inDir);
+            if (inLen > 1e-5) {
+                vec2 pIn = clamp(pTap + (inDir / inLen) * inPx * invSize, lo, hi);
+                accumulateBorderTap(frameColor, frameDepth, fSize, pIn, w3[i + 1],
+                        useDepthGate, zRef, p22, p32, sumRgb, sumW);
+            }
+        }
+    }
+
+    if (sumW <= 1e-5) {
+        return false;
+    }
+    outColor = sumRgb / sumW;
+    return true;
+}
+
 bool tryOutOfBoundsEdgeFill(
     vec3 rayDir,
     mat4 curToFrame,
@@ -603,46 +813,124 @@ bool tryOutOfBoundsEdgeFill(
 ) {
     vec3 dirSrc = mat3(curToFrame) * rayDir;
     vec4 clipSrc = frameProj * vec4(dirSrc, 0.0);
-    bool behindPlane = (clipSrc.w <= 1e-5);
-    vec2 uvEdge;
-    if (!behindPlane) {
-        uvEdge = (clipSrc.xy / clipSrc.w) * 0.5 + 0.5;
-        if (uvEdge.x >= 0.0 && uvEdge.x <= 1.0 && uvEdge.y >= 0.0 && uvEdge.y <= 1.0) {
-            return false;
-        }
-    } else {
-        float xyLen = max(length(dirSrc.xy), 1e-3);
-        vec3 clampedDir = vec3(dirSrc.xy, -0.05 * xyLen);
-        vec4 cFallback = frameProj * vec4(clampedDir, 0.0);
-        if (cFallback.w <= 1e-5) {
-            return false;
-        }
-        uvEdge = (cFallback.xy / cFallback.w) * 0.5 + 0.5;
-    }
 
-    ivec2 fSize = textureSize(frameColor, 0);
-    vec2 invSize = 1.0 / vec2(fSize);
-    vec2 margin = 2.5 * invSize;
-    vec2 uvClamped = clamp(uvEdge, margin, vec2(1.0) - margin);
-
-    bool horizOob = (uvEdge.x < 0.0 || uvEdge.x > 1.0);
-    vec2 tangentStep = horizOob ? vec2(0.0, 2.0 * invSize.y) : vec2(2.0 * invSize.x, 0.0);
-    const float weights[5] = float[5](0.12, 0.22, 0.32, 0.22, 0.12);
-
-    vec3 sumRgb = vec3(0.0);
-    float sumW = 0.0;
-    for (int i = -2; i <= 2; i++) {
-        vec2 suv = clamp(uvClamped + float(i) * tangentStep, margin, vec2(1.0) - margin);
-        if (!isHandSentinelFootprint(frameDepth, suv)) {
-            float w = weights[i + 2];
-            sumRgb += texture(frameColor, suv).rgb * w;
-            sumW += w;
-        }
-    }
-    if (sumW <= 1e-5) {
+    // Strictly reject in-bounds rays so disocclusion / masked-hand holes fall through to Push-Pull
+    if (clipSrc.w > 1e-5 && abs(clipSrc.x) <= clipSrc.w && abs(clipSrc.y) <= clipSrc.w) {
         return false;
     }
-    outColor = sumRgb / sumW;
+
+    // Singularity-free L-infinity box projection onto the [-1, 1]^2 frustum perimeter:
+    // C0-continuous across all 4 edges, corners, and w <= 0 (>90 deg turns), eliminating corner collapse.
+    float maxAbs = max(abs(clipSrc.x), abs(clipSrc.y));
+    if (maxAbs <= 1e-6) {
+        return false;
+    }
+    vec2 uvEdge = (clipSrc.xy / maxAbs) * 0.5 + 0.5;
+    bool horizOob = (abs(clipSrc.x) >= abs(clipSrc.y));
+    float rotOob = clamp(1.0 - max(clipSrc.w, 0.0) / max(maxAbs, 1e-6), 0.0, 1.0);
+    return sampleSmoothBorderColor(frameColor, frameDepth, uvEdge, horizOob, rotOob, false, 0.0, 0.0, 0.0, outColor);
+}
+
+bool tryFrustumBorderContinuation(
+    vec3 pNear,
+    vec3 pFar,
+    mat4 curToFrame,
+    mat4 frameProj,
+    sampler2D frameColor,
+    sampler2D frameDepth,
+    float p22,
+    float p32,
+    out vec3 outColor,
+    out float outDepthCur
+) {
+    float dzRay = pNear.z - pFar.z;
+    if (dzRay <= 1e-4) {
+        return false;
+    }
+    vec3 dCur = (pFar - pNear) / dzRay;
+    vec3 p0 = (curToFrame * vec4(pNear, 1.0)).xyz;
+    vec3 dSrc = mat3(curToFrame) * dCur;
+    vec4 c0 = frameProj * vec4(p0, 1.0);
+    vec4 cd = frameProj * vec4(dSrc, 0.0);
+
+    // Closed-form 5-plane Liang-Barsky clip on s in [0, farPlane] for a + b * s >= 0
+    float sEnter = 0.0;
+    float sExit = ubo.params.w;
+    int enterPlane = -1;
+
+    float pa[5] = float[5](
+        c0.w - ubo.params.z,
+        c0.x + c0.w,
+        c0.w - c0.x,
+        c0.y + c0.w,
+        c0.w - c0.y
+    );
+    float pb[5] = float[5](
+        cd.w,
+        cd.x + cd.w,
+        cd.w - cd.x,
+        cd.y + cd.w,
+        cd.w - cd.y
+    );
+
+    for (int pid = 0; pid < 5; pid++) {
+        float a = pa[pid];
+        float b = pb[pid];
+        if (abs(b) < 1e-7) {
+            if (a < 0.0) {
+                return false;
+            }
+        } else if (b > 0.0) {
+            float s = -a / b;
+            if (s > sEnter) {
+                sEnter = s;
+                enterPlane = pid;
+            }
+        } else {
+            sExit = min(sExit, -a / b);
+        }
+    }
+
+    if (sEnter > sExit || sEnter <= 1e-3 || enterPlane <= 0) {
+        return false;
+    }
+
+    vec3 pEnterSrc = p0 + sEnter * dSrc;
+    float zEnterSrc = -pEnterSrc.z;
+    if (zEnterSrc <= ubo.params.z) {
+        return false;
+    }
+    vec4 cEnter = c0 + sEnter * cd;
+    if (cEnter.w <= 1e-5) {
+        return false;
+    }
+    vec2 uvEntry = (cEnter.xy / cEnter.w) * 0.5 + 0.5;
+    if (enterPlane == 1) uvEntry.x = 0.0;
+    else if (enterPlane == 2) uvEntry.x = 1.0;
+    else if (enterPlane == 3) uvEntry.y = 0.0;
+    else uvEntry.y = 1.0;
+
+    ivec2 fSize = textureSize(frameDepth, 0);
+    vec2 invSize = 1.0 / vec2(fSize);
+    vec2 margin = 2.5 * invSize;
+    vec2 uvClamped = clamp(uvEntry, margin, vec2(1.0) - margin);
+    ivec2 entryPx = clamp(ivec2(uvClamped * vec2(fSize)), ivec2(0), fSize - ivec2(1));
+    float dBorder = texelFetch(frameDepth, entryPx, 0).r;
+    if (dBorder <= 1e-5 || dBorder >= 0.99999) {
+        return false;
+    }
+    float zBorderSrc = rawToLinearZ(dBorder, p22, p32);
+    if (zBorderSrc <= 0.02 || zBorderSrc > zEnterSrc * 1.12 + 0.12) {
+        return false;
+    }
+
+    float oobRatio = clamp(1.0 - zBorderSrc / max(zEnterSrc, 1e-4), 0.0, 1.0);
+    bool onLR = (enterPlane == 1 || enterPlane == 2);
+    if (!sampleSmoothBorderColor(frameColor, frameDepth, uvClamped, onLR, oobRatio, true,
+            zBorderSrc, p22, p32, outColor)) {
+        return false;
+    }
+    outDepthCur = clamp((-pNear.z) + sEnter * (zBorderSrc / max(zEnterSrc, 1e-4)), 0.1, ubo.params.w * 0.5);
     return true;
 }
 
@@ -700,12 +988,14 @@ void main() {
     // -------------------------------------------------------------------------
     // Layer 1: Exact Backward 6DoF Shading from Current Frame via Splat Z-Buffer
     // -------------------------------------------------------------------------
+    bool curRejectedOob = false;
     uint zBits = imageLoad(uCurDepthMin, px).r;
     if (zBits != 0xFFFFFFFFu) {
         float zCur = uintBitsToFloat(zBits);
         vec3 col;
         if (tryBackwardSample(pNear, pFar, zCur, ubo.curToSrc, ubo.worldProj, ubo.invWorldProj,
-                uCurWorldColor, uCurWorldDepth, 0.06, 0.08, ubo.depthProj.x, ubo.depthProj.y, useSr, upscaleMode, col)) {
+                uCurWorldColor, uCurWorldDepth, 0.06, 0.08, ubo.depthProj.x, ubo.depthProj.y, useSr, upscaleMode,
+                curRejectedOob, col)) {
             imageStore(uWarpColor, px, vec4(col, 1.0));
             imageStore(uWarpDepth, px, vec4(zCur, 0.0, 0.0, 0.0));
             return;
@@ -729,24 +1019,31 @@ void main() {
     // Layer 2: History World Frame 3D Backfill (for disocclusion holes)
     // -------------------------------------------------------------------------
     if (ubo.flags.z > 0.5) {
-        ivec2 hSize = imageSize(uHistDepthMin);
-        ivec2 hPx = clamp(ivec2(px.x >> 1, px.y >> 1), ivec2(0), hSize - ivec2(1));
-        uint hzBits = imageLoad(uHistDepthMin, hPx).r;
-        if (hzBits == 0xFFFFFFFFu) {
-            const ivec2 hOffs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-            for (int k = 0; k < 4; k++) {
-                ivec2 np = clamp(hPx + hOffs[k], ivec2(0), hSize - ivec2(1));
-                uint nz = imageLoad(uHistDepthMin, np).r;
-                if (nz < hzBits) {
-                    hzBits = nz;
+        uint hzBits;
+        if (zBits != 0xFFFFFFFFu && ubo.shaderInfo.x > 0.5) {
+            hzBits = zBits;
+        } else {
+            ivec2 hSize = imageSize(uHistDepthMin);
+            ivec2 hPx = clamp(ivec2(px.x >> 1, px.y >> 1), ivec2(0), hSize - ivec2(1));
+            hzBits = imageLoad(uHistDepthMin, hPx).r;
+            if (hzBits == 0xFFFFFFFFu) {
+                const ivec2 hOffs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+                for (int k = 0; k < 4; k++) {
+                    ivec2 np = clamp(hPx + hOffs[k], ivec2(0), hSize - ivec2(1));
+                    uint nz = imageLoad(uHistDepthMin, np).r;
+                    if (nz < hzBits) {
+                        hzBits = nz;
+                    }
                 }
             }
         }
         if (hzBits != 0xFFFFFFFFu) {
             float zHist = uintBitsToFloat(hzBits);
             vec3 hCol;
+            bool histRejectedOob = false;
             if (tryBackwardSample(pNear, pFar, zHist, ubo.curToHist, ubo.histWorldProj, ubo.invHistWorldProj,
-                    uHistWorldColor, uHistWorldDepth, 0.09, 0.14, ubo.depthProj.z, ubo.depthProj.w, useSr, upscaleMode, hCol)) {
+                    uHistWorldColor, uHistWorldDepth, 0.09, 0.14, ubo.depthProj.z, ubo.depthProj.w, useSr, upscaleMode,
+                    histRejectedOob, hCol)) {
                 imageStore(uWarpColor, px, vec4(hCol, 1.0));
                 imageStore(uWarpDepth, px, vec4(zHist, 0.0, 0.0, 0.0));
                 return;
@@ -766,6 +1063,18 @@ void main() {
         imageStore(uWarpColor, px, vec4(edgeCol, 1.0));
         imageStore(uWarpDepth, px, vec4(ubo.params.w, 0.0, 0.0, 0.0));
         return;
+    }
+
+    if (zBits == 0xFFFFFFFFu || curRejectedOob) {
+        vec3 borderCol;
+        float borderZ;
+        if (tryFrustumBorderContinuation(pNear, pFar, ubo.curToSrc, ubo.worldProj,
+                uCurWorldColor, uCurWorldDepth, ubo.depthProj.x, ubo.depthProj.y,
+                borderCol, borderZ)) {
+            imageStore(uWarpColor, px, vec4(borderCol, 1.0));
+            imageStore(uWarpDepth, px, vec4(borderZ, 0.0, 0.0, 0.0));
+            return;
+        }
     }
 
     imageStore(uWarpColor, px, vec4(0.0, 0.0, 0.0, 0.0));

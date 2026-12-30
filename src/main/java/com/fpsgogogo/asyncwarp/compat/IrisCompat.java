@@ -10,8 +10,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -37,6 +43,9 @@ public final class IrisCompat {
     // Reflected Iris API / internal handles
     private static Method mIsPackInUseQuick;
     private static Method mGetCurrentPackName;
+    private static Method mGetCurrentPack;
+    private static Method mGetShaderPackOptionQueue;
+    private static Method mClearShaderPackOptionQueue;
     private static Method mGetPipelineManager;
     private static Method mGetPipelineNullable;
     private static Method mGetIrisConfig;
@@ -44,6 +53,31 @@ public final class IrisCompat {
     private static Method mGetStoredError;
     private static Method mGetShaderpacksDirectory;
     private static Method mGetShaderpacksDirectoryManager;
+
+    private static Method mPackGetOptions;
+    private static Method mPackGetLanguageMap;
+    private static Method mPackGetMenuContainer;
+    private static Method mOptsGetOptionSet;
+    private static Method mOptsGetOptionValues;
+    private static Method mOptSetGetBooleans;
+    private static Method mOptSetGetStrings;
+    private static Method mMergedBoolGetOption;
+    private static Method mMergedStrGetOption;
+    private static Method mBoolOptGetDefault;
+    private static Method mBoolOptGetComment;
+    private static Method mStrOptGetDefault;
+    private static Method mStrOptGetAllowed;
+    private static Method mStrOptGetComment;
+    private static Method mOptValsGetBoolOrDef;
+    private static Method mOptValsGetStrOrDef;
+    private static Method mLangGetLanguages;
+    private static Method mLangGetTranslations;
+    private static Field fMenuMainScreen;
+    private static Field fMenuSubScreens;
+    private static Field fScreenElements;
+    private static Class<?> cMenuOptionElement;
+    private static Field fMenuElemOptionId;
+    private static boolean optionInspectionReady = false;
 
     private static Method mCfgGetShaderPackName;
     private static Method mCfgSetShaderPackName;
@@ -166,6 +200,73 @@ public final class IrisCompat {
                 } catch (Throwable srErr) {
                     fShadowRendererActive = null;
                     LOG.warn("[AsyncWarp][Iris] ShadowRenderer.ACTIVE field unavailable: {}", srErr.getMessage());
+                }
+
+                try {
+                    mGetCurrentPack = irisCls.getMethod("getCurrentPack");
+                    mGetShaderPackOptionQueue = irisCls.getMethod("getShaderPackOptionQueue");
+                    mClearShaderPackOptionQueue = irisCls.getMethod("clearShaderPackOptionQueue");
+
+                    Class<?> packCls = Class.forName("net.irisshaders.iris.shaderpack.ShaderPack");
+                    mPackGetOptions = packCls.getMethod("getShaderPackOptions");
+                    mPackGetLanguageMap = packCls.getMethod("getLanguageMap");
+                    mPackGetMenuContainer = packCls.getMethod("getMenuContainer");
+
+                    Class<?> optsCls = Class.forName("net.irisshaders.iris.shaderpack.option.ShaderPackOptions");
+                    mOptsGetOptionSet = optsCls.getMethod("getOptionSet");
+                    mOptsGetOptionValues = optsCls.getMethod("getOptionValues");
+
+                    Class<?> optSetCls = Class.forName("net.irisshaders.iris.shaderpack.option.OptionSet");
+                    mOptSetGetBooleans = optSetCls.getMethod("getBooleanOptions");
+                    mOptSetGetStrings = optSetCls.getMethod("getStringOptions");
+
+                    Class<?> mergedBoolCls = Class.forName("net.irisshaders.iris.shaderpack.option.MergedBooleanOption");
+                    mMergedBoolGetOption = mergedBoolCls.getMethod("getOption");
+
+                    Class<?> mergedStrCls = Class.forName("net.irisshaders.iris.shaderpack.option.MergedStringOption");
+                    mMergedStrGetOption = mergedStrCls.getMethod("getOption");
+
+                    Class<?> boolOptCls = Class.forName("net.irisshaders.iris.shaderpack.option.BooleanOption");
+                    mBoolOptGetDefault = boolOptCls.getMethod("getDefaultValue");
+                    mBoolOptGetComment = boolOptCls.getMethod("getComment");
+
+                    Class<?> strOptCls = Class.forName("net.irisshaders.iris.shaderpack.option.StringOption");
+                    mStrOptGetDefault = strOptCls.getMethod("getDefaultValue");
+                    mStrOptGetAllowed = strOptCls.getMethod("getAllowedValues");
+                    mStrOptGetComment = strOptCls.getMethod("getComment");
+
+                    Class<?> optValsCls = Class.forName("net.irisshaders.iris.shaderpack.option.values.OptionValues");
+                    mOptValsGetBoolOrDef = optValsCls.getMethod("getBooleanValueOrDefault", String.class);
+                    mOptValsGetStrOrDef = optValsCls.getMethod("getStringValueOrDefault", String.class);
+
+                    Class<?> langCls = Class.forName("net.irisshaders.iris.shaderpack.LanguageMap");
+                    mLangGetLanguages = langCls.getMethod("getLanguages");
+                    mLangGetTranslations = langCls.getMethod("getTranslations", String.class);
+
+                    try {
+                        Class<?> menuCls = Class.forName("net.irisshaders.iris.shaderpack.option.menu.OptionMenuContainer");
+                        fMenuMainScreen = menuCls.getField("mainScreen");
+                        fMenuSubScreens = menuCls.getField("subScreens");
+                        Class<?> screenCls = Class.forName("net.irisshaders.iris.shaderpack.option.menu.OptionMenuElementScreen");
+                        fScreenElements = screenCls.getField("elements");
+                        cMenuOptionElement = Class.forName("net.irisshaders.iris.shaderpack.option.menu.OptionMenuOptionElement");
+                        fMenuElemOptionId = cMenuOptionElement.getField("optionId");
+                    } catch (Throwable menuErr) {
+                        fMenuMainScreen = null;
+                        fMenuSubScreens = null;
+                        fScreenElements = null;
+                        cMenuOptionElement = null;
+                        fMenuElemOptionId = null;
+                        LOG.warn("[AsyncWarp][Iris] OptionMenuContainer introspection unavailable: {}", menuErr.getMessage());
+                    }
+
+                    optionInspectionReady = true;
+                } catch (Throwable optErr) {
+                    optionInspectionReady = false;
+                    mGetCurrentPack = null;
+                    mGetShaderPackOptionQueue = null;
+                    mClearShaderPackOptionQueue = null;
+                    LOG.warn("[AsyncWarp][Iris] Shaderpack option inspection/override API unavailable: {}", optErr.getMessage());
                 }
 
                 irisPresent = true;
@@ -335,6 +436,330 @@ public final class IrisCompat {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    public record ShaderOptionEntry(
+            String name,
+            boolean isBoolean,
+            String currentValue,
+            String defaultValue,
+            List<String> allowedValues,
+            String comment,
+            boolean visibleInMenu
+    ) {
+    }
+
+    public record ShaderPackInspection(
+            String packName,
+            List<ShaderOptionEntry> options,
+            Map<String, String> enUsLang,
+            Map<String, String> activeLang
+    ) {
+    }
+
+    public record ShaderPackConfigSnapshot(
+            String rawPackName,
+            boolean existed,
+            byte[] bytes
+    ) {
+    }
+
+    public static boolean isOptionInspectionAvailable() {
+        ensureProbed();
+        return irisPresent && optionInspectionReady;
+    }
+
+    /**
+     * Inspects the currently loaded Iris ShaderPack options, effective values (profile + .txt overrides),
+     * visible menu option IDs, and case-insensitively matched English + active Minecraft language maps.
+     */
+    @SuppressWarnings("unchecked")
+    public static ShaderPackInspection inspectActiveShaderPack(String activeMcLangCode) {
+        ensureProbed();
+        if (!irisPresent || !optionInspectionReady || !isShaderPackInUse() || mGetCurrentPack == null) {
+            return null;
+        }
+        try {
+            Object optPack = mGetCurrentPack.invoke(null);
+            if (!(optPack instanceof Optional<?> o) || o.isEmpty() || o.get() == null) {
+                return null;
+            }
+            Object pack = o.get();
+            String packName = getConfiguredShaderPackName();
+            if (packName.isEmpty()) {
+                packName = getActiveShaderPackName();
+            }
+
+            Object packOpts = mPackGetOptions.invoke(pack);
+            if (packOpts == null) return null;
+            Object optSet = mOptsGetOptionSet.invoke(packOpts);
+            Object optVals = mOptsGetOptionValues.invoke(packOpts);
+            if (optSet == null || optVals == null) return null;
+
+            // Collect visible menu option IDs so semantic fallback avoids internal constants.
+            boolean hasMenuInfo = false;
+            Set<String> visibleIds = new HashSet<>();
+            if (fMenuMainScreen != null && fMenuSubScreens != null && fScreenElements != null
+                    && cMenuOptionElement != null && fMenuElemOptionId != null) {
+                try {
+                    Object menu = mPackGetMenuContainer.invoke(pack);
+                    if (menu != null) {
+                        collectMenuOptionIds(fMenuMainScreen.get(menu), visibleIds);
+                        Object subsObj = fMenuSubScreens.get(menu);
+                        if (subsObj instanceof Map<?, ?> subs) {
+                            for (Object subScreen : subs.values()) {
+                                collectMenuOptionIds(subScreen, visibleIds);
+                            }
+                        }
+                        hasMenuInfo = true;
+                    }
+                } catch (Throwable menuReadErr) {
+                    LOG.warn("[AsyncWarp][Iris] Failed reading menu container; treating options as visible.", menuReadErr);
+                }
+            }
+
+            List<ShaderOptionEntry> entries = new ArrayList<>();
+            Map<String, Object> boolMap = (Map<String, Object>) mOptSetGetBooleans.invoke(optSet);
+            if (boolMap != null) {
+                for (Map.Entry<String, Object> e : boolMap.entrySet()) {
+                    String key = e.getKey();
+                    Object merged = e.getValue();
+                    if (key == null || merged == null) continue;
+                    Object boolOpt = mMergedBoolGetOption.invoke(merged);
+                    if (boolOpt == null) continue;
+                    boolean curVal = Boolean.TRUE.equals(mOptValsGetBoolOrDef.invoke(optVals, key));
+                    boolean defVal = Boolean.TRUE.equals(mBoolOptGetDefault.invoke(boolOpt));
+                    String comment = extractOptionalString(mBoolOptGetComment.invoke(boolOpt));
+                    boolean vis = !hasMenuInfo || visibleIds.contains(key);
+                    entries.add(new ShaderOptionEntry(
+                            key, true, Boolean.toString(curVal), Boolean.toString(defVal),
+                            List.of("false", "true"), comment, vis));
+                }
+            }
+
+            Map<String, Object> strMap = (Map<String, Object>) mOptSetGetStrings.invoke(optSet);
+            if (strMap != null) {
+                for (Map.Entry<String, Object> e : strMap.entrySet()) {
+                    String key = e.getKey();
+                    Object merged = e.getValue();
+                    if (key == null || merged == null) continue;
+                    Object strOpt = mMergedStrGetOption.invoke(merged);
+                    if (strOpt == null) continue;
+                    Object curObj = mOptValsGetStrOrDef.invoke(optVals, key);
+                    Object defObj = mStrOptGetDefault.invoke(strOpt);
+                    String curVal = curObj != null ? curObj.toString() : "";
+                    String defVal = defObj != null ? defObj.toString() : "";
+                    List<String> allowed = new ArrayList<>();
+                    Object allowedObj = mStrOptGetAllowed.invoke(strOpt);
+                    if (allowedObj instanceof List<?> rawList) {
+                        for (Object av : rawList) {
+                            if (av != null) {
+                                allowed.add(av.toString());
+                            }
+                        }
+                    }
+                    String comment = extractOptionalString(mStrOptGetComment.invoke(strOpt));
+                    boolean vis = !hasMenuInfo || visibleIds.contains(key);
+                    entries.add(new ShaderOptionEntry(
+                            key, false, curVal, defVal,
+                            Collections.unmodifiableList(allowed), comment, vis));
+                }
+            }
+
+            Map<String, String> enUsMap = Map.of();
+            Map<String, String> activeMap = Map.of();
+            Object langObj = mPackGetLanguageMap.invoke(pack);
+            if (langObj != null) {
+                Object langsObj = mLangGetLanguages.invoke(langObj);
+                if (langsObj instanceof Set<?> langs) {
+                    String enKey = findLangKeyIgnoreCase(langs, "en_us");
+                    if (enKey != null) {
+                        enUsMap = copyStringMap(mLangGetTranslations.invoke(langObj, enKey));
+                    }
+                    String desired = (activeMcLangCode != null && !activeMcLangCode.isBlank())
+                            ? activeMcLangCode.trim()
+                            : "en_us";
+                    String activeKey = findLangKeyIgnoreCase(langs, desired);
+                    if (activeKey != null) {
+                        activeMap = activeKey.equals(enKey)
+                                ? enUsMap
+                                : copyStringMap(mLangGetTranslations.invoke(langObj, activeKey));
+                    }
+                }
+            }
+
+            return new ShaderPackInspection(
+                    packName,
+                    Collections.unmodifiableList(entries),
+                    enUsMap,
+                    activeMap
+            );
+        } catch (Throwable t) {
+            LOG.warn("[AsyncWarp][Iris] Failed inspecting active shaderpack options.", t);
+            return null;
+        }
+    }
+
+    private static void collectMenuOptionIds(Object screenObj, Set<String> out) throws IllegalAccessException {
+        if (screenObj == null) return;
+        Object elemsObj = fScreenElements.get(screenObj);
+        if (!(elemsObj instanceof List<?> elems)) return;
+        for (Object elem : elems) {
+            if (elem != null && cMenuOptionElement.isInstance(elem)) {
+                Object id = fMenuElemOptionId.get(elem);
+                if (id instanceof String s && !s.isEmpty()) {
+                    out.add(s);
+                }
+            }
+        }
+    }
+
+    private static String extractOptionalString(Object optObj) {
+        if (optObj instanceof Optional<?> o && o.isPresent() && o.get() != null) {
+            return o.get().toString();
+        }
+        return "";
+    }
+
+    private static String findLangKeyIgnoreCase(Set<?> langs, String target) {
+        if (target == null || target.isEmpty()) return null;
+        String exact = null;
+        for (Object o : langs) {
+            if (o instanceof String s && s.equalsIgnoreCase(target)) {
+                if (s.equals(target)) return s;
+                if (exact == null) exact = s;
+            }
+        }
+        return exact;
+    }
+
+    private static Map<String, String> copyStringMap(Object rawObj) {
+        if (!(rawObj instanceof Map<?, ?> raw) || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> out = new HashMap<>(raw.size());
+        for (Map.Entry<?, ?> e : raw.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null) {
+                out.put(e.getKey().toString(), e.getValue().toString());
+            }
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    /** Resolves shaderpacks/<rawPackName>.txt safely (works for both .zip packs and folder packs). */
+    public static Path getShaderPackConfigPath(String rawPackName) {
+        if (rawPackName == null || rawPackName.isBlank()) return null;
+        if (rawPackName.contains("..") || rawPackName.contains("/") || rawPackName.contains("\\")) {
+            return null;
+        }
+        Path dir = getShaderpacksDirectory();
+        if (dir == null) return null;
+        try {
+            Path resolved = dir.resolve(rawPackName + ".txt").normalize();
+            if (!resolved.startsWith(dir.normalize())) {
+                return null;
+            }
+            return resolved;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Captures the exact raw bytes (or non-existence) of shaderpacks/<rawPackName>.txt before mutation. */
+    public static ShaderPackConfigSnapshot snapshotShaderPackConfig(String rawPackName) {
+        Path path = getShaderPackConfigPath(rawPackName);
+        if (path == null) {
+            return new ShaderPackConfigSnapshot(rawPackName != null ? rawPackName : "", false, null);
+        }
+        try {
+            if (Files.isRegularFile(path)) {
+                return new ShaderPackConfigSnapshot(rawPackName, true, Files.readAllBytes(path));
+            }
+        } catch (Throwable t) {
+            LOG.warn("[AsyncWarp][Iris] Failed snapshotting shaderpack config {}", path, t);
+        }
+        return new ShaderPackConfigSnapshot(rawPackName, false, null);
+    }
+
+    private static void clearOptionQueueSafe() {
+        if (mClearShaderPackOptionQueue != null) {
+            try {
+                mClearShaderPackOptionQueue.invoke(null);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Restores shaderpacks/<rawPackName>.txt to its snapshot bytes (or deletes if originally absent) without reloading. */
+    public static boolean restoreShaderPackConfigFileOnly(ShaderPackConfigSnapshot snapshot) {
+        if (snapshot == null || snapshot.rawPackName() == null || snapshot.rawPackName().isBlank()) {
+            return false;
+        }
+        clearOptionQueueSafe();
+        Path path = getShaderPackConfigPath(snapshot.rawPackName());
+        if (path == null) {
+            return false;
+        }
+        try {
+            if (snapshot.existed() && snapshot.bytes() != null) {
+                Path parent = path.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                Files.write(path, snapshot.bytes());
+            } else {
+                Files.deleteIfExists(path);
+            }
+            return true;
+        } catch (Throwable t) {
+            LOG.warn("[AsyncWarp][Iris] Failed restoring shaderpack config {}", path, t);
+            return false;
+        }
+    }
+
+    /**
+     * Queues option overrides in Iris's shaderPackOptionQueue and triggers Iris.reload() on RenderThread.
+     * Iris automatically persists the resulting values to shaderpacks/<pack>.txt.
+     */
+    @SuppressWarnings("unchecked")
+    public static boolean applyShaderPackOptions(Map<String, String> overrides) {
+        if (overrides == null || overrides.isEmpty()) {
+            return true;
+        }
+        ensureProbed();
+        if (!irisPresent || !optionInspectionReady || mReload == null
+                || mGetShaderPackOptionQueue == null || mClearShaderPackOptionQueue == null) {
+            return false;
+        }
+        try {
+            mClearShaderPackOptionQueue.invoke(null);
+            Map<String, String> queue = (Map<String, String>) mGetShaderPackOptionQueue.invoke(null);
+            if (queue == null) return false;
+            queue.putAll(overrides);
+            mReload.invoke(null);
+            String err = getLastLoadError();
+            if (!err.isEmpty()) {
+                LOG.warn("[AsyncWarp][Iris] Applying shader options {} reported load error: {}", overrides, err);
+                clearOptionQueueSafe();
+                return false;
+            }
+            return isShaderPackInUse();
+        } catch (Throwable t) {
+            clearOptionQueueSafe();
+            LOG.error("[AsyncWarp][Iris] Failed applying shader options {}", overrides, t);
+            return false;
+        }
+    }
+
+    /** Restores a shaderpack's .txt snapshot and performs a single Iris.reload() to target shader state. */
+    public static boolean restoreShaderPackConfigAndReload(
+            ShaderPackConfigSnapshot snapshot,
+            boolean targetShadersEnabled,
+            String targetPackName
+    ) {
+        boolean restored = restoreShaderPackConfigFileOnly(snapshot);
+        boolean reloaded = applyShaderState(targetShadersEnabled, targetPackName);
+        return restored && reloaded;
     }
 
     /**

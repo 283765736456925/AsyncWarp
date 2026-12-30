@@ -7,6 +7,7 @@ import com.fpsgogogo.asyncwarp.core.CameraTrajectoryTracker;
 import com.fpsgogogo.asyncwarp.core.FrameMailbox;
 import com.fpsgogogo.asyncwarp.core.FramePose;
 import com.fpsgogogo.asyncwarp.core.SharedFrameSlot;
+import com.fpsgogogo.asyncwarp.input.MovementInputProbe;
 import com.fpsgogogo.asyncwarp.input.RawInputMouseTracker;
 import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
 import com.fpsgogogo.asyncwarp.win32.Win32Util;
@@ -180,6 +181,7 @@ public final class VulkanWarpRenderer {
     private final FrameMailbox mailbox;
     private final RawInputMouseTracker rawInput;
     private final CameraTrajectoryTracker trajectory;
+    private volatile MovementInputProbe movementProbe;
     private final ShaderCompiler shaderCompiler;
     private final Logger log;
 
@@ -506,6 +508,24 @@ public final class VulkanWarpRenderer {
 
     public void setPreviewCameraState(AsyncWarpController.PreviewCameraState state) {
         this.previewCameraState = state != null ? state : AsyncWarpController.PreviewCameraState.INACTIVE;
+    }
+
+    public void setMovementProbe(MovementInputProbe probe) {
+        this.movementProbe = probe;
+    }
+
+    public static double softClampTranslationDist(double dist, double tickSpeedBlocks) {
+        if (dist <= 0.0) {
+            return 0.0;
+        }
+        double speed = Math.max(0.0, tickSpeedBlocks);
+        double softStart = Math.max(3.5, Math.min(9.0, speed * 3.2));
+        double hardCap = Math.min(12.0, softStart + Math.max(1.5, softStart * 0.35));
+        if (dist <= softStart) {
+            return dist;
+        }
+        double span = hardCap - softStart;
+        return softStart + span * (1.0 - Math.exp(-(dist - softStart) / span));
     }
 
     private void runLoop(CountDownLatch initLatch) {
@@ -1508,11 +1528,15 @@ public final class VulkanWarpRenderer {
         long fpsWindowFrames = 0L;
         long lastFrameEndNanos = System.nanoTime();
         long nextCustomPacingNanos = System.nanoTime();
+        long lastClampPoseIndex = -1L;
+        double posePeakTickSpeed = 0.0;
 
         while (running.get()) {
             if (!cfg.isEnabled() || !overlayVisible.get() || !mailbox.hasPublishedFrame()) {
                 presentingLive = false;
                 lastPresentId = 0L;
+                lastClampPoseIndex = -1L;
+                posePeakTickSpeed = 0.0;
                 sleepMillis(5);
                 lastFrameEndNanos = System.nanoTime();
                 nextCustomPacingNanos = lastFrameEndNanos;
@@ -1699,18 +1723,28 @@ public final class VulkanWarpRenderer {
                     posDeltaLen = 0.0005f;
                 } else if (allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
                     if (snap.valid && !snap.frozen && snap.continuityEpoch == pose.continuityEpoch) {
-                        snap.samplePosition(sampleDisplayNs, liveCamPos);
+                        MovementInputProbe probe = this.movementProbe;
+                        boolean probeActive = probe != null && probe.isAvailable();
+                        boolean moveKeyHeld = probeActive && probe.pollHorizontalHeld(lateLatchNs);
+                        long lastMoveReleaseNs = probeActive ? probe.getLastHorizontalReleaseNanos() : 0L;
+                        snap.samplePosition(sampleDisplayNs, probeActive, moveKeyHeld, lastMoveReleaseNs, liveCamPos);
+                        if (pose.frameIndex != lastClampPoseIndex) {
+                            lastClampPoseIndex = pose.frameIndex;
+                            posePeakTickSpeed = snap.tickSpeedBlocks;
+                        } else if (snap.tickSpeedBlocks > posePeakTickSpeed) {
+                            posePeakTickSpeed = snap.tickSpeedBlocks;
+                        }
                         double dx = liveCamPos[0] - pose.posX;
                         double dy = liveCamPos[1] - pose.posY;
                         double dz = liveCamPos[2] - pose.posZ;
                         double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                        if (dist > 4.0) {
-                            // Safety clamp against extreme lag spikes
-                            double s = 4.0 / dist;
+                        double clampedDist = softClampTranslationDist(dist, posePeakTickSpeed);
+                        if (clampedDist < dist && dist > 1e-9) {
+                            double s = clampedDist / dist;
                             dx *= s;
                             dy *= s;
                             dz *= s;
-                            dist = 4.0;
+                            dist = clampedDist;
                         }
                         curPosX = pose.posX + dx;
                         curPosY = pose.posY + dy;
@@ -2437,7 +2471,8 @@ public final class VulkanWarpRenderer {
 
                 VK10.vkCmdBindDescriptorSets(computeCmdBuf, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pullPipeLayout, 0,
                         stack.longs(pullDs[lvl]), null);
-                int pullFlags = (lvl == 0 && curSlot.pose != null && curSlot.pose.irisShaderActive) ? 1 : 0;
+                int pullFlags = ((lvl & 0xFF) << 8)
+                        | ((lvl == 0 && curSlot.pose != null && curSlot.pose.irisShaderActive) ? 1 : 0);
                 push5.put(0, srcC.width).put(1, srcC.height).put(2, dstC.width).put(3, dstC.height).put(4, pullFlags);
                 VK10.vkCmdPushConstants(computeCmdBuf, pullPipeLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push5);
                 VK10.vkCmdDispatch(computeCmdBuf, divCeil(dstC.width, 16), divCeil(dstC.height, 16), 1);
