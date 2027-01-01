@@ -1,14 +1,14 @@
 # AsyncWarp
 
 [![Release](https://img.shields.io/github/v/release/283765736456925/AsyncWarp?include_prereleases&style=flat-square)](https://github.com/283765736456925/AsyncWarp/releases)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-52a535?style=flat-square)](https://www.minecraft.net/)
-[![Loader](https://img.shields.io/badge/NeoForge-21.1%2B-f16436?style=flat-square)](https://neoforged.net/)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1%20%7C%201.21.1-52a535?style=flat-square)](https://www.minecraft.net/)
+[![Loader](https://img.shields.io/badge/Forge%2047%2B%20%7C%20NeoForge%2021.1%2B-f16436?style=flat-square)](https://neoforged.net/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=flat-square)](https://github.com/283765736456925/AsyncWarp/releases)
 [![License](https://img.shields.io/github/license/283765736456925/AsyncWarp?style=flat-square)](LICENSE)
 
-面向 **Minecraft 1.21.1 (NeoForge)** 的软件级 **6DoF / 3DoF 异步重投影（Async Frame Warp）+ 对称超视场渲染（Overscan）** 模组。通过同卡 OpenGL → Vulkan 零拷贝互操作（`GL_EXT_memory_object` / `VK_KHR_external_memory_win32`），在 OpenGL 版 Minecraft（含 Sodium + Iris 光影与大型整合包如 ATM10）中实现类似 NVIDIA Reflex 2 Frame Warp 的超低视角延迟与高刷输出。
+面向 **Minecraft 1.21.1 (NeoForge)** 与 **Minecraft 1.20.1 (Forge)** 的软件级 **6DoF / 3DoF 异步重投影（Async Frame Warp）+ 对称超视场渲染（Overscan）** 模组。通过同卡 OpenGL → Vulkan 零拷贝互操作（`GL_EXT_memory_object` / `VK_KHR_external_memory_win32`），在 OpenGL 版 Minecraft（含 Sodium / Embeddium + Iris / Oculus 光影与大型整合包如 ATM10）中实现类似 NVIDIA Reflex 2 Frame Warp 的超低视角延迟与高刷输出。
 
-> **English Summary**: Software-level **6DoF / 3DoF Async Frame Warp + Symmetric Overscan** mod for **Minecraft 1.21.1 (NeoForge 21.1+)** on Windows x64. Uses single-GPU OpenGL → Vulkan zero-copy external memory interop, Win32 Raw Input (`WM_INPUT`), independent Vulkan presentation, and depth-aware disocclusion hole filling—compatible with **Sodium**, **Iris Shaders**, and heavy modpacks like **ATM10**.
+> **English Summary**: Software-level **6DoF / 3DoF Async Frame Warp + Symmetric Overscan** mod for **Minecraft 1.21.1 (NeoForge 21.1+)** and **Minecraft 1.20.1 (Forge 47+)** on Windows x64. Uses single-GPU OpenGL → Vulkan zero-copy external memory interop, Win32 Raw Input (`WM_INPUT`), independent Vulkan presentation, and depth-aware disocclusion hole filling—compatible with **Sodium / Embeddium**, **Iris / Oculus Shaders**, and heavy modpacks like **ATM10**.
 
 ## 核心特性
 
@@ -26,14 +26,17 @@
 ## 运行环境
 
 - **操作系统**：Windows x64（显卡驱动需支持 Vulkan 与 OpenGL-Vulkan 外部显存互操作）
-- **Minecraft**：`1.21.1`
-- **模组加载器**：NeoForge `21.1+`（已在 NeoForge `21.1.268` / ATM10 环境验证）
-- **兼容性**：支持原版、Sodium、Iris 光影（MakeUp-UltraFast、BSL 等）及大型整合包（ATM10）
+- **Minecraft & 加载器**：
+  - `1.21.1` — NeoForge `21.1+`（Java 21，已在 NeoForge `21.1.268` / ATM10 环境验证）
+  - `1.20.1` — Forge `47+`（Java 17，已在 Forge `47.4.0` 环境验证）
+- **兼容性**：支持原版、Sodium / Embeddium、Iris / Oculus 光影（MakeUp-UltraFast、BSL 等）及大型整合包（ATM10）
 
 ## 安装方式
 
-1. 前往 [Releases](https://github.com/283765736456925/AsyncWarp/releases) 页面下载最新 `asyncwarp-*.jar`。
-2. 将 JAR 文件放入 Minecraft 1.21.1 NeoForge 实例的 `mods/` 目录并启动游戏即可。
+1. 前往 [Releases](https://github.com/283765736456925/AsyncWarp/releases) 页面，按你的游戏版本与加载器下载对应的 JAR：
+   - Minecraft 1.21.1 (NeoForge)：`asyncwarp-*-mc1.21.1-neoforge.jar`（或 `asyncwarp-*+mc1.21.1-neoforge.jar`）
+   - Minecraft 1.20.1 (Forge)：`asyncwarp-*+mc1.20.1-forge.jar`
+2. 将 JAR 文件放入实例的 `mods/` 目录并启动游戏即可。
 3. 首次启动会自动生成配置文件 `config/asyncwarp/config.json`。
 
 ## 游戏内设置菜单与快捷键
@@ -74,17 +77,21 @@ AsyncWarp 将原 `F6`–`F10` 五个快捷键合并为**单一快捷键**管理�
 
 ## 从源码构建
 
-需要 **JDK 21**：
+本项目使用 **Stonecutter** 管理多版本构建，需要 **JDK 21**（1.20.1 目标由 Gradle Toolchain 自动使用 JDK 17）：
 
 ```powershell
-# 编译并打包成品 JAR（输出至 build/libs/asyncwarp-0.2.1-alpha.jar）
-.\gradlew.bat build
+# 编译并打包所有版本 JAR（输出至 versions/<target>/build/libs/）
+.\gradlew.bat buildAll
+
+# 仅构建单个目标版本
+.\gradlew.bat :1.21.1-neoforge:build
+.\gradlew.bat :1.20.1-forge:build
 
 # 运行 GL/Vulkan 零拷贝互操作硬件探针
-.\gradlew.bat runInteropProbe
+.\gradlew.bat :1.21.1-neoforge:runInteropProbe
 
-# 启动开发沙盒客户端
-.\gradlew.bat runClient
+# 启动当前激活版本的开发沙盒客户端
+.\gradlew.bat runActiveClient
 ```
 
 > 可选参数：国内网络可附加 `-PuseAliyunMirror=true` 加速依赖拉取，或通过 `-PlocalMavenRepo=<path>` 指定本地 Maven 缓存目录。
