@@ -100,7 +100,6 @@ public final class AsyncWarpController {
     private int currentOverscanPct = 0;
     private float currentScaleX = 1.0f;
     private float currentScaleY = 1.0f;
-    private boolean currentWorldDepthMatchesSlot = true;
 
     public interface WorldFrameListener {
         void onAnyFrameCompleted(long endNanos, double worldRenderMs);
@@ -602,7 +601,6 @@ public final class AsyncWarpController {
      *          native world FPS is below refresh rate (no 120->80 FPS VBlank step-drop).
      */
     public boolean beginWorldRenderGate(Minecraft mc, boolean renderLevel) {
-        if (overlayWindow != null) overlayWindow.pumpMessages();
         worldRenderSkippedThisLoop = false;
         AsyncWarpConfig cfg = AsyncWarpConfig.get();
         long now = System.nanoTime();
@@ -857,7 +855,6 @@ public final class AsyncWarpController {
         currentOverscanPct = overscanPct;
         currentScaleX = (float) worldW / (float) baseW;
         currentScaleY = (float) worldH / (float) baseH;
-        currentWorldDepthMatchesSlot = true;
 
         // Clear world target (color + depth=1.0) and overlay target (transparent 0,0,0,0 + depth=1.0)
         overlayTarget.clearTransparent();
@@ -1261,8 +1258,12 @@ public final class AsyncWarpController {
         if (splitActiveThisFrame && cfg.isSeparateHandHud()
                 && worldTarget != null && overlayTarget != null
                 && pose != null && pose.hasSeparateOverlay) {
+            // Native 3DoF samples only color. Preserve depth for scaling, Iris hand
+            // masks, and all positional reprojection paths.
+            pose.depthExported = cfg.getReprojectionMode() == AsyncWarpConfig.ReprojectionMode.DOF_6
+                    || pose.isDownscaled() || pose.hasMaskedHandInWorld || pose.irisShaderActive;
             boolean published = mailbox.publishSplitFromOpenGL(
-                    worldTarget.frameBufferId, worldTarget.width, worldTarget.height, currentWorldDepthMatchesSlot,
+                    worldTarget.frameBufferId, worldTarget.width, worldTarget.height, pose.depthExported,
                     overlayTarget.frameBufferId, overlayTarget.width, overlayTarget.height,
                     pose
             );

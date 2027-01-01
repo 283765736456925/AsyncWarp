@@ -15,6 +15,8 @@ public final class FramePose {
     public final boolean warpEligible;
     /** True when world is in worldColor/worldDepth (overscanned) and Hand+HUD is in overlayColor (native). */
     public final boolean hasSeparateOverlay;
+    /** Depth validity follows the frame, even when F8 changes mode mid-flight. */
+    public boolean depthExported;
     /** True when Iris shader mode extracted shaded hand into overlay and stamped 0.0 depth holes in worldTarget. */
     public volatile boolean hasMaskedHandInWorld = false;
     /** True when an Iris shaderpack pipeline rendered this world frame (enables TAA/FXAA/Bloom silhouette edge decontamination). */

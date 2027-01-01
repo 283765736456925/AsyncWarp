@@ -1656,9 +1656,10 @@ public final class VulkanWarpRenderer {
                 boolean phase4Atm10Test = Boolean.getBoolean("asyncwarp.phase4Atm10Test");
                 boolean phase2AutoTest = (Boolean.getBoolean("asyncwarp.phase2WorldTest") || phase3IrisTest || phase4Atm10Test)
                         && pose.hasSeparateOverlay;
+                boolean depthAvailable = curSlot.hasDepth && pose.depthExported;
                 boolean benchSim6DoF = this.benchmarkSimulate6DoF
                         && pose.hasSeparateOverlay
-                        && curSlot.hasDepth
+                        && depthAvailable
                         && mode == AsyncWarpConfig.ReprojectionMode.DOF_6;
                 AsyncWarpController.PreviewCameraState pvState = this.previewCameraState;
                 boolean previewWarp = pose.isPreviewWarp && pvState.active && pose.hasSeparateOverlay;
@@ -1707,7 +1708,7 @@ public final class VulkanWarpRenderer {
                 float posDeltaLen = 0.0f;
                 CameraTrajectoryTracker.Snapshot snap = trajectory.getLatest();
                 boolean bobChanged = false;
-                if (phase2AutoTest && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
+                if (phase2AutoTest && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && depthAvailable) {
                     // Strafe 0.35 blocks to the camera's right in world space
                     Vector3f rightWorld = new Vector3f(0.35f, 0.0f, 0.0f).rotate(pose.cameraRotation);
                     curPosX = pose.posX + rightWorld.x;
@@ -1721,7 +1722,7 @@ public final class VulkanWarpRenderer {
                     curPosY = pose.posY + rightWorld.y;
                     curPosZ = pose.posZ + rightWorld.z;
                     posDeltaLen = 0.0005f;
-                } else if (allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth) {
+                } else if (allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && depthAvailable) {
                     if (snap.valid && !snap.frozen && snap.continuityEpoch == pose.continuityEpoch) {
                         MovementInputProbe probe = this.movementProbe;
                         boolean probeActive = probe != null && probe.isAvailable();
@@ -1786,14 +1787,21 @@ public final class VulkanWarpRenderer {
                 boolean bobWarping = allowWarp && bobChanged;
                 boolean fovWarping = allowWarp && fovChanged;
                 boolean translating = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
-                        && curSlot.hasDepth && posDeltaLen > 1e-4f;
-                boolean extremeFlick = allowWarp && mode == AsyncWarpConfig.ReprojectionMode.DOF_6
-                        && curSlot.hasDepth && (Math.abs(dYaw) > 6.5f || Math.abs(dPitch) > 6.5f);
+                        && depthAvailable && posDeltaLen > 1e-4f;
+                // A fast rotation exposes stale geometry from the previous frame.
+                // Use the current color only, without depth splatting or temporal fill.
+                boolean extremeFlick = allowWarp && !phase2AutoTest && Math.max(Math.abs(dYaw), Math.abs(dPitch)) > 6.5f;
+                if (extremeFlick) {
+                    translating = false;
+                    curPosX = pose.posX;
+                    curPosY = pose.posY;
+                    curPosZ = pose.posZ;
+                }
                 // Cover BOTH DOF_6 and DOF_3 under Iris shaders so masked hand pixels never leak into 3DoF warp!
                 boolean irisMaskedHandWarp = allowWarp && pose.hasMaskedHandInWorld
-                        && curSlot.hasDepth && (rotating || translating || bobWarping || fovWarping);
-                boolean runFull6DoF = translating || extremeFlick
-                        || (bobWarping && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && curSlot.hasDepth);
+                        && depthAvailable && (rotating || translating || bobWarping || fovWarping);
+                boolean runFull6DoF = translating
+                        || (!extremeFlick && bobWarping && mode == AsyncWarpConfig.ReprojectionMode.DOF_6 && depthAvailable);
                 boolean runResolvePath = runFull6DoF || irisMaskedHandWarp;
                 boolean runSplat = runFull6DoF;
                 boolean swizzleBgra = usingAsyncComputeQueue && (swapchainFormat == VK10.VK_FORMAT_B8G8R8A8_UNORM);
@@ -1812,7 +1820,11 @@ public final class VulkanWarpRenderer {
                     curToSrc.identity();
                 }
 
-                boolean useHistory = runResolvePath && cfg.isHistoryBackfill() && histSlot != null && histSlot.hasDepth;
+                boolean useHistory = runResolvePath && !extremeFlick && cfg.isHistoryBackfill() && histSlot != null
+                        && histSlot.hasDepth && histSlot.pose != null && histSlot.pose.depthExported
+                        && histSlot.pose.continuityEpoch == pose.continuityEpoch
+                        && Math.abs(wrapDegrees(histSlot.pose.yawDeg - pose.yawDeg)) <= 6.5f
+                        && Math.abs(histSlot.pose.pitchDeg - pose.pitchDeg) <= 6.5f;
                 if (useHistory) {
                     FramePose hPose = histSlot.pose;
                     buildRigidTransform(hPose.cameraRotation, hPose.posX, hPose.posY, hPose.posZ,

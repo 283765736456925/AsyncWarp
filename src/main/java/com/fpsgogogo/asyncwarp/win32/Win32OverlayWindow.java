@@ -3,12 +3,12 @@ package com.fpsgogogo.asyncwarp.win32;
 import org.lwjgl.glfw.GLFWNativeWin32;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
-import org.lwjgl.system.windows.MSG;
 import org.lwjgl.system.windows.User32;
 import org.lwjgl.system.windows.WNDCLASSEX;
 import org.lwjgl.system.windows.WindowProc;
 import org.slf4j.Logger;
 
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 
 /**
@@ -20,8 +20,8 @@ import java.nio.ByteBuffer;
  * hosts the Vulkan Swapchain cleanly on top of the GLFW client area while letting 100% of mouse, keyboard,
  * focus, and drag events pass straight through to Minecraft.
  *
- * The render thread owns the child HWND. With threaded GLFW polling (e.g. Ixeris),
- * the parent belongs to another thread, which cannot dispatch the child's messages.
+ * Keep both HWNDs on the GLFW event thread. HTTRANSPARENT only forwards
+ * hit tests within that thread, even when both windows belong to one process.
  */
 public final class Win32OverlayWindow {
     private static final String CLASS_NAME = "AsyncWarpVulkanOverlayClass";
@@ -30,6 +30,7 @@ public final class Win32OverlayWindow {
     private static final int SWP_NOACTIVATE = 0x0010;
     private static final int SWP_NOREDRAW = 0x0008;
 
+    private final Method dispatch;
     private final Logger log;
     private final long hInstance;
     private final long parentHwnd;
@@ -58,8 +59,37 @@ public final class Win32OverlayWindow {
             return User32.DefWindowProc(hwnd, uMsg, wParam, lParam);
         });
 
-        registerWindowClass();
-        createChildHwnd(Math.max(1, initialWidth), Math.max(1, initialHeight));
+        dispatch = findDispatcher();
+        onWindowThread(() -> {
+            registerWindowClass();
+            createChildHwnd(Math.max(1, initialWidth), Math.max(1, initialHeight));
+        });
+    }
+
+    // Ixeris is an optional bootstrap module. Resolve once, never per frame.
+    private static Method findDispatcher() {
+        try {
+            Class<?> ixeris = Class.forName("me.decce.ixeris.core.Ixeris");
+            if (!Boolean.TRUE.equals(ixeris.getMethod("isInitialized").invoke(null))) return null;
+            return Class.forName("me.decce.ixeris.core.threading.MainThreadDispatcher",
+                    true, ixeris.getClassLoader()).getMethod("runNow", Runnable.class);
+        } catch (ClassNotFoundException absent) {
+            return null;
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Unsupported Ixeris dispatcher", error);
+        }
+    }
+
+    private void onWindowThread(Runnable action) {
+        if (dispatch == null) {
+            action.run();
+            return;
+        }
+        try {
+            dispatch.invoke(null, action);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Ixeris window dispatch failed", error);
+        }
     }
 
     private void registerWindowClass() {
@@ -111,23 +141,6 @@ public final class Win32OverlayWindow {
                 Long.toHexString(childHwnd), Long.toHexString(parentHwnd), width, height);
     }
 
-    /** Called on the creating thread even on frames skipped by the render gate. */
-    public void pumpMessages() {
-        if (childHwnd == 0L) return;
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            MSG msg = MSG.malloc(stack);
-            // Limit work per frame and leave GLFW's input queue alone. WM_QUIT
-            // bypasses HWND filters, so preserve it for the outer event loop.
-            for (int i = 0; i < 64 && User32.PeekMessage(msg, childHwnd, 0, 0, User32.PM_REMOVE); i++) {
-                if (msg.message() == User32.WM_QUIT) {
-                    User32.PostMessage(0L, User32.WM_QUIT, msg.wParam(), 0L);
-                    break;
-                }
-                User32.DispatchMessage(msg);
-            }
-        }
-    }
-
     public long getHwnd() {
         return childHwnd;
     }
@@ -142,20 +155,25 @@ public final class Win32OverlayWindow {
 
     public void setVisible(boolean show) {
         if (childHwnd == 0L || this.visible == show) return;
-        User32.ShowWindow(childHwnd, show ? User32.SW_SHOWNA : User32.SW_HIDE);
+        onWindowThread(() -> User32.ShowWindow(childHwnd, show ? User32.SW_SHOWNA : User32.SW_HIDE));
         this.visible = show;
     }
 
     public boolean syncSize(int width, int height) {
         if (childHwnd == 0L || width <= 0 || height <= 0) return false;
         if (width == currentWidth && height == currentHeight) return false;
-        User32.SetWindowPos(childHwnd, 0L, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        onWindowThread(() -> User32.SetWindowPos(childHwnd, 0L, 0, 0, width, height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW));
         this.currentWidth = width;
         this.currentHeight = height;
         return true;
     }
 
     public void destroy() {
+        onWindowThread(this::destroyOnWindowThread);
+    }
+
+    private void destroyOnWindowThread() {
         if (childHwnd != 0L) {
             User32.ShowWindow(childHwnd, User32.SW_HIDE);
             User32.DestroyWindow(childHwnd);
