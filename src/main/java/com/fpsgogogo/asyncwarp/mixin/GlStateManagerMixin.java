@@ -21,7 +21,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *  2) Standard alpha blends (defaultBlendFunc: SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ZERO):
  *     redirect dstAlpha ZERO -> ONE_MINUS_SRC_ALPHA for exact premultiplied alpha accumulation.
  *  3) Crosshair invert blend (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR, ONE, ZERO):
- *     redirect dstAlpha ZERO -> ONE_MINUS_SRC_ALPHA so transparent crosshair texels preserve background alpha.
+ *     redirect alpha factors to (ZERO, ONE) so opaque black backgrounds in custom crosshair textures
+ *     never stamp alpha=1.0 onto OverlayHudTarget while preserving existing destination alpha.
  */
 @Mixin(GlStateManager.class)
 public abstract class GlStateManagerMixin {
@@ -122,6 +123,11 @@ public abstract class GlStateManagerMixin {
         if (sourceFactor == GL11.GL_SRC_ALPHA && destFactor == GL11.GL_ZERO) {
             _blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ZERO, GL11.GL_ONE, GL11.GL_ZERO);
             ci.cancel();
+            return;
+        }
+        if (sourceFactor == GL11.GL_ONE_MINUS_DST_COLOR && destFactor == GL11.GL_ONE_MINUS_SRC_COLOR) {
+            _blendFuncSeparate(sourceFactor, destFactor, GL11.GL_ZERO, GL11.GL_ONE);
+            ci.cancel();
         }
     }
 
@@ -145,6 +151,12 @@ public abstract class GlStateManagerMixin {
         if (srcFactor == GL11.GL_SRC_ALPHA && dstFactor == GL11.GL_ZERO
                 && (srcFactorAlpha != GL11.GL_ONE || dstFactorAlpha != GL11.GL_ZERO)) {
             _blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ZERO, GL11.GL_ONE, GL11.GL_ZERO);
+            ci.cancel();
+            return;
+        }
+        if (srcFactor == GL11.GL_ONE_MINUS_DST_COLOR && dstFactor == GL11.GL_ONE_MINUS_SRC_COLOR
+                && (srcFactorAlpha != GL11.GL_ZERO || dstFactorAlpha != GL11.GL_ONE)) {
+            _blendFuncSeparate(srcFactor, dstFactor, GL11.GL_ZERO, GL11.GL_ONE);
             ci.cancel();
             return;
         }

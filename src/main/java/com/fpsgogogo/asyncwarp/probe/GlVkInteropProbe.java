@@ -1,5 +1,6 @@
 package com.fpsgogogo.asyncwarp.probe;
 
+import com.fpsgogogo.asyncwarp.vulkan.LwjglStackHelper;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWVidMode;
@@ -11,7 +12,6 @@ import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GLCapabilities;
-import org.lwjgl.system.Configuration;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -127,15 +127,6 @@ public final class GlVkInteropProbe {
             """;
 
     private static final long KERNEL32_CLOSE_HANDLE = resolveCloseHandle();
-
-    static {
-        // NVIDIA 581+ exposes 250+ Vulkan device extensions; LWJGL's VkInstance.<init> enumerates them on MemoryStack
-        // which overflows the default 64 KB stack. Raise STACK_SIZE so newly spawned threads get 512 KB.
-        Integer cur = Configuration.STACK_SIZE.get();
-        if (cur == null || cur < 512) {
-            Configuration.STACK_SIZE.set(512);
-        }
-    }
 
     private GlVkInteropProbe() {
     }
@@ -331,33 +322,6 @@ public final class GlVkInteropProbe {
     }
 
     private static VkInstance createVkInstance(Logger log) {
-        // Run VkInstance creation on a fresh thread so its thread-local MemoryStack picks up the 512 KB STACK_SIZE
-        // even if the caller (e.g. Minecraft's RenderThread) already initialized a 64 KB MemoryStack.
-        final VkInstance[] holder = new VkInstance[1];
-        final Throwable[] err = new Throwable[1];
-        Thread t = new Thread(() -> {
-            try {
-                holder[0] = createVkInstanceOnCurrentThread(log);
-            } catch (Throwable ex) {
-                err[0] = ex;
-            }
-        }, "AsyncWarp-VkInit");
-        t.setDaemon(true);
-        t.start();
-        try {
-            t.join();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while creating VkInstance", e);
-        }
-        if (err[0] != null) {
-            if (err[0] instanceof RuntimeException re) throw re;
-            throw new RuntimeException("Failed to create VkInstance", err[0]);
-        }
-        return holder[0];
-    }
-
-    private static VkInstance createVkInstanceOnCurrentThread(Logger log) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             IntBuffer extCount = stack.mallocInt(1);
             checkVk(VK10.vkEnumerateInstanceExtensionProperties((ByteBuffer) null, extCount, null),
@@ -404,7 +368,7 @@ public final class GlVkInteropProbe {
             PointerBuffer pInst = stack.mallocPointer(1);
             checkVk(VK10.vkCreateInstance(ci, null, pInst), "vkCreateInstance");
             log.info("[Probe][VK] Created VkInstance (API 1.3), enabled extensions: {}", enabled);
-            return new VkInstance(pInst.get(0), ci);
+            return LwjglStackHelper.createVkInstance(pInst.get(0), ci, log);
         }
     }
 

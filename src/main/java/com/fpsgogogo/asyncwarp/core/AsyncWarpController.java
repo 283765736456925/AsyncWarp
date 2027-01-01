@@ -1167,14 +1167,22 @@ public final class AsyncWarpController {
             worldFpsWindowStart = now;
         }
 
-        if (!cfg.isEnabled() || fbW <= 0 || fbH <= 0 || !vulkanRenderer.isReady()) {
+        boolean settingsPreview = mc.screen instanceof com.fpsgogogo.asyncwarp.ui.AsyncWarpSettingsScreen
+                || mc.screen instanceof com.fpsgogogo.asyncwarp.ui.AsyncWarpBenchmarkScreen;
+        boolean phase1SmokeTest = Boolean.getBoolean("asyncwarp.phase1SmokeTest");
+        // Hide the Vulkan child HWND on menus and non-preview GUIs (chat, inventory, search boxes, etc.)
+        // so Windows native IME candidate windows / IMBlocker / ModernUI render over GLFW without being occluded.
+        boolean hideOverlayForUi = !phase1SmokeTest
+                && (mc.level == null || (mc.screen != null && !settingsPreview));
+
+        if (!cfg.isEnabled() || fbW <= 0 || fbH <= 0 || !vulkanRenderer.isReady() || hideOverlayForUi) {
             ensureLevelRendererSize(mc, fbW, fbH);
             vulkanRenderer.setOverlayVisible(false);
             overlayWindow.setVisible(false);
             pendingWorldPose = null;
             splitActiveThisFrame = false;
             lastPublishedFrameWasSplit = false;
-            if (Boolean.getBoolean("asyncwarp.phase1SmokeTest") && !vulkanRenderer.isReady()) {
+            if (phase1SmokeTest && !vulkanRenderer.isReady()) {
                 LOG.error("[AsyncWarp][SmokeTest] FAIL: VulkanWarpRenderer became not-ready; stopping Minecraft.");
                 mc.stop();
             }
@@ -1188,9 +1196,6 @@ public final class AsyncWarpController {
         } else if (now - lastMonitorCheckNanos >= 1_000_000_000L) {
             lastMonitorCheckNanos = now;
             vulkanRenderer.setOnPrimaryMonitor(isWindowOnPrimaryMonitor(win.getWindow()));
-        }
-        if (!overlayWindow.isVisible()) {
-            overlayWindow.setVisible(true);
         }
 
         // Ensure zero-copy mailbox matches current (worldW x worldH) + (fbW x fbH) + stencil mode
@@ -1299,6 +1304,9 @@ public final class AsyncWarpController {
 
         if (mailbox.hasPublishedFrame()) {
             vulkanRenderer.setOverlayVisible(true);
+            if (!overlayWindow.isVisible()) {
+                overlayWindow.setVisible(true);
+            }
         }
 
         // Periodic telemetry log every 5 seconds

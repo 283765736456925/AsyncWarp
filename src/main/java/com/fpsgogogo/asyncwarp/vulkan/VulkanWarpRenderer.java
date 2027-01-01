@@ -16,7 +16,6 @@ import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.lwjgl.PointerBuffer;
-import org.lwjgl.system.Configuration;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTGlobalPriority;
@@ -142,13 +141,6 @@ public final class VulkanWarpRenderer {
     private static final int PUSH_32_BYTES = 32;   // RcasPush with previewZoom + motionBlur velocity + frameIndex
     private static final int MAX_PYR_LEVELS = 13;  // Full convergence down to 1x1 up to 8K
     private int activePyrLevels = 11;              // Dynamically sized per swapchain (1080p -> 11 levels -> 1x1)
-
-    static {
-        Integer cur = Configuration.STACK_SIZE.get();
-        if (cur == null || cur < 512) {
-            Configuration.STACK_SIZE.set(512);
-        }
-    }
 
     private static final class GpuImage {
         long image;
@@ -398,10 +390,10 @@ public final class VulkanWarpRenderer {
     }
 
     public void setOverlayVisible(boolean visible) {
-        boolean prev = overlayVisible.getAndSet(visible);
-        if (visible && !prev) {
-            requestedSwapchainGen.incrementAndGet();
-        }
+        // Avoid unconditionally recreating the Vulkan swapchain (~400ms hitch) every time a GUI is closed.
+        // Swapchain creation/recreation is already triggered when swapchain == 0L, on resize (markSwapchainDirty),
+        // or if the driver reports VK_ERROR_OUT_OF_DATE_KHR on acquire/present.
+        overlayVisible.set(visible);
     }
 
     public void setMonitorRefreshHz(int hz) {
@@ -595,7 +587,7 @@ public final class VulkanWarpRenderer {
                     .ppEnabledExtensionNames(ppInstExts);
             PointerBuffer pInst = stack.mallocPointer(1);
             checkVk(VK10.vkCreateInstance(instCi, null, pInst), "vkCreateInstance");
-            this.vkInstance = new VkInstance(pInst.get(0), instCi);
+            this.vkInstance = LwjglStackHelper.createVkInstance(pInst.get(0), instCi, log);
 
             VkWin32SurfaceCreateInfoKHR surfCi = VkWin32SurfaceCreateInfoKHR.calloc(stack)
                     .sType(KHRWin32Surface.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR)
