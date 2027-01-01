@@ -1,18 +1,18 @@
 plugins {
     id 'java-library'
     id 'maven-publish'
-    id 'net.neoforged.moddev' version '2.0.151'
+    id 'net.neoforged.moddev.legacyforge'
     id 'idea'
 }
 
-version = mod_version
+version = "${mod_version}+mc${minecraft_version}-forge"
 group = mod_group_id
 
 base {
     archivesName = mod_id
 }
 
-java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+java.toolchain.languageVersion = JavaLanguageVersion.of(Integer.parseInt(project.property('java_version').toString()))
 
 repositories {
     if (project.hasProperty('localMavenRepo')) {
@@ -30,7 +30,6 @@ repositories {
     mavenCentral()
 }
 
-// Optionally prioritize user-configured local repo or mirror before remote defaults.
 afterEvaluate {
     def aliyun = repositories.findByName('aliyunPublic')
     if (aliyun != null) {
@@ -44,8 +43,8 @@ afterEvaluate {
     }
 }
 
-neoForge {
-    version = project.neo_version
+legacyForge {
+    version = project.forge_version
 
     parchment {
         mappingsVersion = project.parchment_mappings_version
@@ -57,8 +56,10 @@ neoForge {
             client()
             if (project.hasProperty('customGameDir')) {
                 gameDirectory = project.file(project.property('customGameDir').toString())
+            } else {
+                gameDirectory = rootProject.file("run/${project.name}")
             }
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
             if (project.findProperty('exitAfterSelfCheck') == 'true') {
                 systemProperty 'asyncwarp.exitAfterSelfCheck', 'true'
             }
@@ -91,6 +92,11 @@ neoForge {
     }
 }
 
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    config "${mod_id}.mixins.json"
+}
+
 configurations {
     runtimeClasspath.extendsFrom localRuntime
     shadercWinNatives {
@@ -104,9 +110,20 @@ configurations {
 }
 
 dependencies {
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    // MixinExtras for @WrapOperation / @WrapWithCondition on Forge 1.20.1
+    compileOnly(annotationProcessor("io.github.llamalad7:mixinextras-common:0.4.1"))
+    modImplementation(jarJar("io.github.llamalad7:mixinextras-forge:0.4.1")) {
+        version {
+            strictly "[0.4.0,)"
+            prefer "0.4.1"
+        }
+    }
+
     implementation platform("org.lwjgl:lwjgl-bom:${lwjgl_version}")
 
-    // Compile-time access to Vulkan & Shaderc bindings (not bundled by MC 1.21.1)
+    // Compile-time access to Vulkan & Shaderc bindings (not bundled by Minecraft)
     implementation "org.lwjgl:lwjgl-vulkan:${lwjgl_version}"
     implementation "org.lwjgl:lwjgl-shaderc:${lwjgl_version}"
 
@@ -115,7 +132,7 @@ dependencies {
     additionalRuntimeClasspath "org.lwjgl:lwjgl-shaderc:${lwjgl_version}"
     additionalRuntimeClasspath "org.lwjgl:lwjgl-shaderc:${lwjgl_version}:natives-windows"
 
-    // Bundle into final mod jar via NeoForge Jar-in-Jar for ATM10 deployment
+    // Bundle into final mod jar via Forge Jar-in-Jar
     jarJar("org.lwjgl:lwjgl-vulkan:${lwjgl_version}") {
         version {
             strictly "[3.3.0,4.0.0)"
@@ -149,8 +166,8 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
     var replaceProperties = [
             minecraft_version      : minecraft_version,
             minecraft_version_range: minecraft_version_range,
-            neo_version            : neo_version,
-            neo_version_range      : neo_version_range,
+            forge_version          : forge_version,
+            forge_version_range    : forge_version_range,
             loader_version_range   : loader_version_range,
             mod_id                 : mod_id,
             mod_name               : mod_name,
@@ -160,8 +177,11 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
     ]
     inputs.properties replaceProperties
     expand replaceProperties
-    from "src/main/templates"
-    into "build/generated/sources/modMetadata"
+    from(rootProject.file("src/main/templates")) {
+        include 'META-INF/mods.toml'
+        include 'pack.mcmeta'
+    }
+    into layout.buildDirectory.dir("generated/sources/modMetadata")
 }
 
 var extractBundledShadercNative = tasks.register('extractBundledShadercNative', Copy) {
@@ -177,10 +197,28 @@ var extractBundledShadercNative = tasks.register('extractBundledShadercNative', 
 
 sourceSets.main.resources.srcDir generateModMetadata
 sourceSets.main.resources.srcDir layout.buildDirectory.dir('generated/resources/shadercNatives')
+
 tasks.named('processResources').configure {
     dependsOn extractBundledShadercNative
+    dependsOn generateModMetadata
+    filesMatching("${mod_id}.mixins.json") {
+        filter { String line ->
+            def out = line.replace('"JAVA_21"', '"JAVA_17"')
+            if (out.contains('"required": true,')) {
+                out = out + '\n  "refmap": "' + mod_id + '.refmap.json",'
+            }
+            return out
+        }
+    }
 }
-neoForge.ideSyncTask generateModMetadata
+
+legacyForge.ideSyncTask generateModMetadata
+
+tasks.named('jar').configure {
+    manifest.attributes([
+            'MixinConfigs': "${mod_id}.mixins.json"
+    ])
+}
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'

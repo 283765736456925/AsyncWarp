@@ -7,7 +7,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.Window;
+//? if >=1.21 {
 import net.minecraft.client.DeltaTracker;
+//?} else {
+/*import net.minecraft.client.Timer;
+*///?}
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
 import org.lwjgl.glfw.GLFW;
@@ -29,7 +33,11 @@ public abstract class MinecraftMixin {
 
     @Shadow
     @Final
+    //? if >=1.21 {
     private DeltaTracker.Timer timer;
+    //?} else {
+    /*private Timer timer;
+    *///?}
 
     @Shadow
     private int frames;
@@ -46,9 +54,10 @@ public abstract class MinecraftMixin {
     }
 
     /**
-     * Captures the exact wall-clock instant when DeltaTracker.Timer#advanceTime runs so
+     * Captures the exact wall-clock instant when Timer#advanceTime runs so
      * CameraTrajectoryTracker can PLL-lock tickOriginNanos without integer-ms velocity sawtooth.
      */
+    //? if >=1.21 {
     @WrapOperation(
             method = "runTick",
             at = @At(
@@ -67,16 +76,42 @@ public abstract class MinecraftMixin {
         }
         return ticks;
     }
+    //?} else {
+    /*@Inject(method = "runTick", at = @At("HEAD"))
+    private void asyncwarp$resetSkippedLoopFlagAtHead(boolean renderLevel, CallbackInfo ci) {
+        AsyncWarpController.get().resetSkippedLoopFlag();
+    }
+
+    @WrapOperation(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/Timer;advanceTime(J)I"
+            )
+    )
+    private int asyncwarp$captureTimerAdvance(
+            Timer timer, long timeMs, Operation<Integer> original) {
+        AsyncWarpController controller = AsyncWarpController.get();
+        long nowNs = System.nanoTime();
+        int ticks = original.call(timer, timeMs);
+        controller.onTimerAdvanced(timeMs, nowNs, ticks);
+        return ticks;
+    }
+    *///?}
 
     /**
-     * Phase-locks CameraTrajectoryTracker to Minecraft's DeltaTracker right after the client tick loop.
+     * Phase-locks CameraTrajectoryTracker to Minecraft's Timer right after the client tick loop.
      */
     @Inject(
             method = "runTick",
             at = @At(
                     value = "INVOKE",
                     target = "Lcom/mojang/blaze3d/platform/Window;setErrorSection(Ljava/lang/String;)V",
+                    //? if >=1.21 {
                     ordinal = 0
+                    //?} else {
+                    /*ordinal = 1
+                    *///?}
             )
     )
     private void asyncwarp$syncTrajectoryAfterTicks(boolean renderLevel, CallbackInfo ci) {
@@ -84,9 +119,10 @@ public abstract class MinecraftMixin {
     }
 
     /**
-     * Non-tick-blocking world render gate: decides before RenderFrameEvent.Pre whether to run this
+     * Non-tick-blocking world render gate: decides before render frame pre-event whether to run this
      * render frame or skip it so 20Hz game ticks, WASD movement, and 6DoF trajectory stay smooth.
      */
+    //? if neoforge {
     @Inject(
             method = "runTick",
             at = @At(
@@ -130,6 +166,54 @@ public abstract class MinecraftMixin {
     private boolean asyncwarp$gateRenderFramePost(DeltaTracker deltaTracker) {
         return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
     }
+    //?} else {
+    /*@Inject(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraftforge/event/ForgeEventFactory;onRenderTickStart(F)V",
+                    remap = false
+            )
+    )
+    private void asyncwarp$evaluateWorldRenderGate(boolean renderLevel, CallbackInfo ci) {
+        AsyncWarpController.get().beginWorldRenderGate((Minecraft) (Object) this, renderLevel);
+    }
+
+    @WrapWithCondition(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraftforge/event/ForgeEventFactory;onRenderTickStart(F)V",
+                    remap = false
+            )
+    )
+    private boolean asyncwarp$gateRenderFramePre(float partialTicks) {
+        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
+    }
+
+    @WrapWithCondition(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/GameRenderer;render(FJZ)V"
+            )
+    )
+    private boolean asyncwarp$gateWorldRenderForTestCap(GameRenderer gameRenderer, float partialTicks, long nanoTime, boolean renderLevel) {
+        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
+    }
+
+    @WrapWithCondition(
+            method = "runTick",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraftforge/event/ForgeEventFactory;onRenderTickEnd(F)V",
+                    remap = false
+            )
+    )
+    private boolean asyncwarp$gateRenderFramePost(float partialTicks) {
+        return !AsyncWarpController.get().wasWorldRenderSkippedThisLoop();
+    }
+    *///?}
 
     @WrapWithCondition(
             method = "runTick",

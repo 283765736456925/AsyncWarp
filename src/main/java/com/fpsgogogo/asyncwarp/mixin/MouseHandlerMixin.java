@@ -44,7 +44,11 @@ public abstract class MouseHandlerMixin {
      * directly into MC's accumulatedDX/DY.
      */
     @Inject(method = "turnPlayer", at = @At("HEAD"))
+    //? if >=1.21 {
     private void asyncwarp$feedRawMouseToTurnPlayer(double movementTime, CallbackInfo ci) {
+    //?} else {
+    /*private void asyncwarp$feedRawMouseToTurnPlayer(CallbackInfo ci) {
+    *///?}
         AsyncWarpController ctrl = AsyncWarpController.get();
         if (ctrl.isRawMouseClaimed()) {
             long[] dxDy = ctrl.drainRawMouseForMc();

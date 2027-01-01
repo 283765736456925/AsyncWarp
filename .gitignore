@@ -48,5 +48,6 @@ phase4_test/
 我的原始提示词.txt
 视频简介.txt
 
-# Local Modrinth upload staging
+# Local Modrinth upload staging & video publishing materials
 modrinth_staging/
+publishing/

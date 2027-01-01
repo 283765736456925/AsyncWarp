@@ -46,9 +46,10 @@ public final class ShaderCompiler {
             }
             byte[] bytes = in.readAllBytes();
             String bundledHash = sha256HexBytes(bytes);
+            String shortHash = bundledHash.substring(0, Math.min(8, bundledHash.length()));
             Path nativesDir = gameDir.resolve("config").resolve("asyncwarp").resolve("natives");
-            Path dllPath = nativesDir.resolve("shaderc-3.3.3.dll");
-            Path hashPath = nativesDir.resolve("shaderc-3.3.3.dll.sha256");
+            Path dllPath = nativesDir.resolve("shaderc-" + shortHash + ".dll");
+            Path hashPath = nativesDir.resolve("shaderc-" + shortHash + ".dll.sha256");
             Files.createDirectories(nativesDir);
 
             boolean needWrite = true;
@@ -160,8 +161,10 @@ public final class ShaderCompiler {
             throw new IllegalStateException("Failed to initialize shaderc compiler");
         }
         try {
+            // Target Vulkan 1.2 (SPIR-V 1.5) instead of 1.3 (SPIR-V 1.6) to avoid a spirv-opt bug
+            // in LWJGL 3.3.1's bundled shaderc ("Unhandled inst type (opcode: 331)").
             Shaderc.shaderc_compile_options_set_target_env(
-                    options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_3);
+                    options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_2);
             Shaderc.shaderc_compile_options_set_optimization_level(
                     options, Shaderc.shaderc_optimization_level_performance);
 

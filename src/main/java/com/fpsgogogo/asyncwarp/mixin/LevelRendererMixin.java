@@ -41,7 +41,12 @@ public abstract class LevelRendererMixin {
             method = "renderLevel",
             at = @At(
                     value = "INVOKE",
+                    //? if >=1.21 {
                     target = "Lnet/minecraft/client/particle/ParticleEngine;render(Lnet/minecraft/client/renderer/LightTexture;Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/culling/Frustum;Ljava/util/function/Predicate;)V"
+                    //?} else {
+                    /*target = "Lnet/minecraft/client/particle/ParticleEngine;render(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource$BufferSource;Lnet/minecraft/client/renderer/LightTexture;Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/culling/Frustum;)V",
+                    remap = false
+                    *///?}
             )
     )
     private void asyncwarp$ensureOverscanViewportBeforeParticles(CallbackInfo ci) {
@@ -52,7 +57,12 @@ public abstract class LevelRendererMixin {
             method = "renderLevel",
             at = @At(
                     value = "INVOKE",
+                    //? if neoforge {
                     target = "Lnet/neoforged/neoforge/client/ClientHooks;dispatchRenderStage(Lnet/neoforged/neoforge/client/event/RenderLevelStageEvent$Stage;Lnet/minecraft/client/renderer/LevelRenderer;Lcom/mojang/blaze3d/vertex/PoseStack;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;ILnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;)V"
+                    //?} else {
+                    /*target = "Lnet/minecraftforge/client/ForgeHooksClient;dispatchRenderStage(Lnet/minecraftforge/client/event/RenderLevelStageEvent$Stage;Lnet/minecraft/client/renderer/LevelRenderer;Lcom/mojang/blaze3d/vertex/PoseStack;Lorg/joml/Matrix4f;ILnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;)V",
+                    remap = false
+                    *///?}
             )
     )
     private void asyncwarp$ensureOverscanViewportBeforeRenderStage(CallbackInfo ci) {

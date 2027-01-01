@@ -25,7 +25,6 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Mth;
 import org.lwjgl.glfw.GLFW;
@@ -54,15 +53,6 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         MOTION_BLUR,
         RESULT
     }
-
-    private static final ResourceLocation INWORLD_MENU_BACKGROUND =
-            ResourceLocation.withDefaultNamespace("textures/gui/inworld_menu_background.png");
-    private static final ResourceLocation INWORLD_MENU_LIST_BACKGROUND =
-            ResourceLocation.withDefaultNamespace("textures/gui/inworld_menu_list_background.png");
-    private static final ResourceLocation SCROLLER_SPRITE =
-            ResourceLocation.withDefaultNamespace("widget/scroller");
-    private static final ResourceLocation SCROLLER_BACKGROUND_SPRITE =
-            ResourceLocation.withDefaultNamespace("widget/scroller_background");
 
     private static final int COL_WHITE = 0xFFFFFFFF;
     private static final int COL_TEXT = 0xFFE0E0E0;
@@ -1339,7 +1329,11 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     // =========================================================================
 
     @Override
+    //? if >=1.21 {
     public void renderBackground(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+    //?} else {
+    /*public void renderBackground(GuiGraphics gg) {
+    *///?}
         // Keep the live 3D world 100% sharp and unblurred across every wizard step.
     }
 
@@ -1382,7 +1376,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     }
 
     private void drawVanillaPanel(GuiGraphics gg, int x, int y, int w, int h, int tint) {
-        Screen.renderMenuBackgroundTexture(gg, INWORLD_MENU_BACKGROUND, x, y, 0.0F, 0.0F, w, h);
+        UiCompat.renderPanelBackground(gg, true, false, x, y, w, h);
         gg.drawManaged(() -> {
             gg.fill(x, y, x + w, y + h, tint);
             gg.renderOutline(x - 1, y - 1, w + 2, h + 2, COL_OUTER_SHADOW);
@@ -1485,8 +1479,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         gg.fill(0, 0, this.width, this.height, 0x50000000);
         drawVanillaPanel(gg, this.panelX, this.panelY, this.panelW, this.panelH, 0x38000000);
 
-        Screen.renderMenuBackgroundTexture(gg, INWORLD_MENU_LIST_BACKGROUND,
-                this.shaderListX, this.shaderListY, 0.0F, 0.0F, this.shaderListW, this.shaderListH);
+        UiCompat.renderPanelBackground(gg, true, true,
+                this.shaderListX, this.shaderListY, this.shaderListW, this.shaderListH);
 
         gg.drawManaged(() -> {
             gg.fill(this.shaderListX, this.shaderListY,
@@ -1554,8 +1548,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                 int thumbH = Mth.clamp((int) ((float) (trackH * trackH) / Math.max(1, totalH)), 20, trackH);
                 int thumbY = this.shaderListY + 1 + (int) Math.round((this.shaderScroll / maxScroll) * (trackH - thumbH));
                 int sx = this.shaderListX + this.shaderListW - 7;
-                gg.blitSprite(SCROLLER_BACKGROUND_SPRITE, sx, this.shaderListY + 1, 6, trackH);
-                gg.blitSprite(SCROLLER_SPRITE, sx, thumbY, 6, thumbH);
+                UiCompat.renderScrollbar(gg, sx, this.shaderListY + 1, trackH, thumbY, thumbH);
             }
         }
 
@@ -1628,8 +1621,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         final String sub = Component.translatable(
                 "screen.asyncwarp.bench.conflict.subtitle", active.size(), packLabel).getString();
 
-        Screen.renderMenuBackgroundTexture(gg, INWORLD_MENU_LIST_BACKGROUND,
-                this.conflictListX, this.conflictListY, 0.0F, 0.0F, this.conflictListW, this.conflictListH);
+        UiCompat.renderPanelBackground(gg, true, true,
+                this.conflictListX, this.conflictListY, this.conflictListW, this.conflictListH);
 
         gg.drawManaged(() -> {
             gg.fill(this.conflictListX, this.conflictListY,
@@ -1724,8 +1717,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             int thumbH = Mth.clamp((int) ((float) (trackH * trackH) / Math.max(1, totalH)), 20, trackH);
             int thumbY = this.conflictListY + 1 + (int) Math.round((this.conflictScroll / maxScroll) * (trackH - thumbH));
             int sx = this.conflictListX + this.conflictListW - 7;
-            gg.blitSprite(SCROLLER_BACKGROUND_SPRITE, sx, this.conflictListY + 1, 6, trackH);
-            gg.blitSprite(SCROLLER_SPRITE, sx, thumbY, 6, thumbH);
+            UiCompat.renderScrollbar(gg, sx, this.conflictListY + 1, trackH, thumbY, thumbH);
         }
 
         // Hover detail box
@@ -2153,10 +2145,8 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         final int contentX = this.panelX + 10;
         final int contentW = this.panelW - 26;
 
-        RenderSystem.enableBlend();
-        gg.blit(Screen.INWORLD_HEADER_SEPARATOR, this.panelX + 1, this.resultViewportTop - 2, 0.0F, 0.0F, this.panelW - 2, 2, 32, 2);
-        gg.blit(Screen.INWORLD_FOOTER_SEPARATOR, this.panelX + 1, this.resultViewportBottom, 0.0F, 0.0F, this.panelW - 2, 2, 32, 2);
-        RenderSystem.disableBlend();
+        UiCompat.renderHeaderSeparator(gg, true, this.panelX + 1, this.resultViewportTop - 2, this.panelW - 2);
+        UiCompat.renderFooterSeparator(gg, true, this.panelX + 1, this.resultViewportBottom, this.panelW - 2);
 
         final int hz = AsyncWarpController.get().getMonitorRefreshHz();
         final int vanillaCap = this.minecraft != null && this.minecraft.getWindow() != null
@@ -2335,8 +2325,7 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
             int thumbH = Mth.clamp((int) ((float) (trackH * trackH) / Math.max(1, this.resultContentH)), 22, trackH);
             int thumbY = this.resultViewportTop + (int) Math.round((this.resultScroll / maxScroll) * (trackH - thumbH));
             int sx = this.panelX + this.panelW - 9;
-            gg.blitSprite(SCROLLER_BACKGROUND_SPRITE, sx, this.resultViewportTop, 6, trackH);
-            gg.blitSprite(SCROLLER_SPRITE, sx, thumbY, 6, thumbH);
+            UiCompat.renderScrollbar(gg, sx, this.resultViewportTop, trackH, thumbY, thumbH);
         }
 
         int bgMouseX = this.confirmingDiscard ? -1000 : mouseX;
@@ -2633,7 +2622,11 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     }
 
     @Override
+    //? if >=1.21 {
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+    //?} else {
+    /*public boolean mouseScrolled(double mouseX, double mouseY, double scrollY) {
+    *///?}
         if (this.step == Step.RESULT && this.confirmingDiscard) {
             return true;
         }
@@ -2672,7 +2665,11 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
                 return true;
             }
         }
+        //? if >=1.21 {
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+        //?} else {
+        /*return super.mouseScrolled(mouseX, mouseY, scrollY);
+        *///?}
     }
 
     @Override
@@ -2868,7 +2865,12 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
     private void restoreOnCancel() {
         if (!this.session.cancelAndRestore(this.minecraft) && this.minecraft != null) {
             this.minecraft.getToasts().addToast(SystemToast.multiline(this.minecraft,
-                    SystemToast.SystemToastId.PACK_LOAD_FAILURE, this.getTitle(),
+                    //? if >=1.21 {
+                    SystemToast.SystemToastId.PACK_LOAD_FAILURE,
+                    //?} else {
+                    /*SystemToast.SystemToastIds.PACK_LOAD_FAILURE,
+                    *///?}
+                    this.getTitle(),
                     Component.translatable("screen.asyncwarp.bench.conflict.restore_failed")));
         }
     }
@@ -2892,7 +2894,11 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
         if (dir == null) return;
         try {
             Files.createDirectories(dir);
+            //? if >=1.21 {
             Util.getPlatform().openPath(dir);
+            //?} else {
+            /*Util.getPlatform().openFile(dir.toFile());
+            *///?}
         } catch (Throwable t) {
             this.step2Error = t.getMessage() != null ? t.getMessage() : t.toString();
         }
@@ -2941,13 +2947,24 @@ public final class AsyncWarpBenchmarkScreen extends Screen {
 
         @Override
         protected void renderWidget(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+            boolean highlighted = this.isHoveredOrFocused();
+            //? if >=1.21 {
             gg.setColor(1.0F, 1.0F, 1.0F, this.alpha);
             RenderSystem.enableBlend();
             RenderSystem.enableDepthTest();
-            boolean highlighted = this.isHoveredOrFocused();
             gg.blitSprite(SPRITES.get(this.active, highlighted),
                     this.getX(), this.getY(), this.getWidth(), this.getHeight());
             gg.setColor(1.0F, 1.0F, 1.0F, 1.0F);
+            //?} else {
+            /*gg.setColor(1.0F, 1.0F, 1.0F, this.alpha);
+            RenderSystem.enableBlend();
+            RenderSystem.enableDepthTest();
+            int yOff = !this.active ? 46 : (highlighted ? 86 : 66);
+            gg.blitNineSliced(WIDGETS_LOCATION,
+                    this.getX(), this.getY(), this.getWidth(), this.getHeight(),
+                    20, 4, 200, 20, 0, yOff);
+            gg.setColor(1.0F, 1.0F, 1.0F, 1.0F);
+            *///?}
             if (this.active) {
                 gg.fill(this.getX() + 1, this.getY() + 1,
                         this.getX() + this.getWidth() - 1, this.getY() + this.getHeight() - 1,

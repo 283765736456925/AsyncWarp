@@ -16,7 +16,11 @@ import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.platform.Window;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Camera;
+//? if >=1.21 {
 import net.minecraft.client.DeltaTracker;
+//?} else {
+/*import net.minecraft.client.Timer;
+*///?}
 import net.minecraft.client.Minecraft;
 import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
@@ -585,7 +589,11 @@ public final class AsyncWarpController {
         trajectoryTracker.onClientTick(mc);
     }
 
+    //? if >=1.21 {
     public void onPostClientTicks(Minecraft mc, DeltaTracker timer) {
+    //?} else {
+    /*public void onPostClientTicks(Minecraft mc, Timer timer) {
+    *///?}
         trajectoryTracker.syncPhase(mc, timer);
     }
 
@@ -877,6 +885,7 @@ public final class AsyncWarpController {
      * from projectionMatrix into frustumMatrix) into effectiveWorldProj = P * (MV * R(q)), then computes the
      * exact single-source-of-truth bobView(t_src) matrix so invWorldProj cleanly un-bobs both Vanilla and Iris!
      */
+    //? if >=1.21 {
     public void onWorldCameraCaptured(
             Minecraft mc,
             Camera camera,
@@ -885,9 +894,22 @@ public final class AsyncWarpController {
             float farPlane,
             double capturedFovDeg,
             float capturedFovMod) {
+        onWorldCameraCaptured(mc, camera, camera.getPartialTickTime(), camera.getRoll(), frustumMatrix, projectionMatrix, farPlane, capturedFovDeg, capturedFovMod);
+    }
+    //?}
+
+    public void onWorldCameraCaptured(
+            Minecraft mc,
+            Camera camera,
+            float pt,
+            float rollDeg,
+            Matrix4f frustumMatrix,
+            Matrix4f projectionMatrix,
+            float farPlane,
+            double capturedFovDeg,
+            float capturedFovMod) {
         if (!initialized) return;
 
-        float pt = camera.getPartialTickTime();
         trajectoryTracker.anchorToRenderedCamera(mc, camera, pt);
 
         boolean previewWarp = this.previewCameraState.active
@@ -914,7 +936,17 @@ public final class AsyncWarpController {
         float projM32 = projectionMatrix.m32();
 
         // Do not mutate caller's frustumMatrix or projectionMatrix!
-        Matrix4f viewPostEffects = new Matrix4f(frustumMatrix).rotate(camera.rotation());
+        // In MC 1.21+, Camera#rotation() uses OpenGL -Z forward: rotationYXZ(PI - yaw, -pitch, -roll).
+        // In MC 1.20.1, Camera#rotation() uses +Z forward: rotationYXZ(-yaw, +pitch, 0) (180° Y-flipped!),
+        // and Forge's ComputeCameraAngles event updates yaw/pitch/roll without updating Camera#rotation().
+        // Build the canonical -Z-forward quaternion on <1.21 so both viewPostEffects and FramePose match 1.21+!
+        //? if >=1.21 {
+        org.joml.Quaternionf camRot = camera.rotation();
+        //?} else {
+        /*org.joml.Quaternionf camRot = FramePose.buildMcCameraQuaternion(
+                camera.getYRot(), camera.getXRot(), rollDeg, new org.joml.Quaternionf());
+        *///?}
+        Matrix4f viewPostEffects = new Matrix4f(frustumMatrix).rotate(camRot);
         Matrix4f effectiveWorldProj = new Matrix4f(projectionMatrix).mul(viewPostEffects);
 
         boolean noSpinning = (mc.player == null || mc.player.spinningEffectIntensity <= 1e-4f);
@@ -942,11 +974,11 @@ public final class AsyncWarpController {
                 splitActiveThisFrame && AsyncWarpConfig.get().isSeparateHandHud(),
                 camera.getYRot(),
                 camera.getXRot(),
-                camera.getRoll(),
+                rollDeg,
                 camera.getPosition().x,
                 camera.getPosition().y,
                 camera.getPosition().z,
-                camera.rotation(),
+                camRot,
                 winW, winH,
                 bW, bH,
                 wW, wH,
@@ -1103,7 +1135,12 @@ public final class AsyncWarpController {
         setOverscanWorldActive(false);
 
         if (shutDown) return;
-        if (!initialized && !initAttempted && mc.isGameLoadFinished()) {
+        //? if >=1.21 {
+        boolean gameLoadFinished = mc.isGameLoadFinished();
+        //?} else {
+        /*boolean gameLoadFinished = mc.getOverlay() == null;
+        *///?}
+        if (!initialized && !initAttempted && gameLoadFinished) {
             ensureInitializedOnRenderThread(mc);
         }
         if (!initialized) return;
@@ -1284,9 +1321,15 @@ public final class AsyncWarpController {
             }
             if ((Boolean.getBoolean("asyncwarp.phase3IrisTest") && phase2SplitFramesExported == 15)
                     || (phase4Atm10Test && phase2SplitFramesExported == 20)) {
+                //? if >=1.21 {
                 if (!mc.getDebugOverlay().showDebugScreen()) {
                     mc.getDebugOverlay().toggleOverlay();
                 }
+                //?} else {
+                /*if (!mc.options.renderDebug) {
+                    mc.options.renderDebug = true;
+                }
+                *///?}
             }
             int dumpTrigger = phase4Atm10Test ? 45 : 35;
             if (autoWorldTest && !phase2DumpedGlImages && phase2SplitFramesExported >= dumpTrigger) {

@@ -15,7 +15,6 @@ import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Mth;
 import org.lwjgl.glfw.GLFW;
@@ -44,17 +43,6 @@ import java.util.function.Supplier;
  * and release/debounce commit for VRAM/swapchain-rebuilding sliders.
  */
 public final class AsyncWarpSettingsScreen extends Screen {
-    private static final ResourceLocation INWORLD_MENU_BACKGROUND =
-            ResourceLocation.withDefaultNamespace("textures/gui/inworld_menu_background.png");
-    private static final ResourceLocation MENU_LIST_BACKGROUND =
-            ResourceLocation.withDefaultNamespace("textures/gui/menu_list_background.png");
-    private static final ResourceLocation INWORLD_MENU_LIST_BACKGROUND =
-            ResourceLocation.withDefaultNamespace("textures/gui/inworld_menu_list_background.png");
-    private static final ResourceLocation SCROLLER_SPRITE =
-            ResourceLocation.withDefaultNamespace("widget/scroller");
-    private static final ResourceLocation SCROLLER_BACKGROUND_SPRITE =
-            ResourceLocation.withDefaultNamespace("widget/scroller_background");
-
     // Vanilla MC color palette
     private static final int COL_WHITE = 0xFFFFFFFF;
     private static final int COL_TEXT = 0xFFE0E0E0;
@@ -887,6 +875,7 @@ public final class AsyncWarpSettingsScreen extends Screen {
     // =========================================================================
 
     @Override
+    //? if >=1.21 {
     public void renderBackground(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
         if (!this.inWorld) {
             this.renderPanorama(gg, partialTick);
@@ -895,23 +884,29 @@ public final class AsyncWarpSettingsScreen extends Screen {
         }
         // In-world: intentionally skip super.renderBackground() so the 3D world on the right stays razor-sharp!
     }
+    //?} else {
+    /*public void renderBackground(GuiGraphics gg) {
+        if (!this.inWorld) {
+            this.renderDirtBackground(gg);
+        }
+    }
+    *///?}
 
     @Override
     public void render(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+        //? if >=1.21 {
         this.renderBackground(gg, mouseX, mouseY, partialTick);
+        //?} else {
+        /*this.renderBackground(gg);
+        *///?}
 
         int bgMouseX = this.confirmingAdvanced ? -1000 : mouseX;
         int bgMouseY = this.confirmingAdvanced ? -1000 : mouseY;
 
-        ResourceLocation menuTex = this.inWorld ? INWORLD_MENU_BACKGROUND : Screen.MENU_BACKGROUND;
-        ResourceLocation listTex = this.inWorld ? INWORLD_MENU_LIST_BACKGROUND : MENU_LIST_BACKGROUND;
-        ResourceLocation headerSep = this.inWorld ? Screen.INWORLD_HEADER_SEPARATOR : Screen.HEADER_SEPARATOR;
-        ResourceLocation footerSep = this.inWorld ? Screen.INWORLD_FOOTER_SEPARATOR : Screen.FOOTER_SEPARATOR;
-
         // 1. Panel textures (header, content, footer)
-        Screen.renderMenuBackgroundTexture(gg, menuTex, this.panelX, this.panelY, 0.0F, 0.0F, this.panelW, this.headerH);
-        Screen.renderMenuBackgroundTexture(gg, listTex, this.panelX, this.contentTop, 0.0F, 0.0F, this.panelW, this.contentBottom - this.contentTop);
-        Screen.renderMenuBackgroundTexture(gg, menuTex, this.panelX, this.contentBottom, 0.0F, 0.0F, this.panelW, this.panelY + this.panelH - this.contentBottom);
+        UiCompat.renderPanelBackground(gg, this.inWorld, false, this.panelX, this.panelY, this.panelW, this.headerH);
+        UiCompat.renderPanelBackground(gg, this.inWorld, true, this.panelX, this.contentTop, this.panelW, this.contentBottom - this.contentTop);
+        UiCompat.renderPanelBackground(gg, this.inWorld, false, this.panelX, this.contentBottom, this.panelW, this.panelY + this.panelH - this.contentBottom);
 
         // Subtle darkening inside panel for crisp readability over bright sky/snow
         gg.fill(this.panelX, this.panelY, this.panelX + this.panelW, this.panelY + this.panelH, this.inWorld ? 0x38000000 : 0x20000000);
@@ -921,10 +916,8 @@ public final class AsyncWarpSettingsScreen extends Screen {
         gg.renderOutline(this.panelX, this.panelY, this.panelW, this.panelH, COL_BORDER);
 
         // 3. Full-width header & footer separators
-        RenderSystem.enableBlend();
-        gg.blit(headerSep, this.panelX + 1, this.contentTop - 2, 0.0F, 0.0F, this.panelW - 2, 2, 32, 2);
-        gg.blit(footerSep, this.panelX + 1, this.contentBottom, 0.0F, 0.0F, this.panelW - 2, 2, 32, 2);
-        RenderSystem.disableBlend();
+        UiCompat.renderHeaderSeparator(gg, this.inWorld, this.panelX + 1, this.contentTop - 2, this.panelW - 2);
+        UiCompat.renderFooterSeparator(gg, this.inWorld, this.panelX + 1, this.contentBottom, this.panelW - 2);
 
         // 4. Header title & live telemetry summary line
         renderHeaderText(gg);
@@ -984,8 +977,7 @@ public final class AsyncWarpSettingsScreen extends Screen {
             int trackH = this.contentBottom - this.contentTop;
             int thumbH = Mth.clamp((int) ((float) (trackH * trackH) / (float) this.totalContentHeight), 24, trackH);
             int thumbY = this.contentTop + (int) Math.round((this.scrollAmount / (double) maxScroll) * (trackH - thumbH));
-            gg.blitSprite(SCROLLER_BACKGROUND_SPRITE, this.scrollbarX, this.contentTop, 6, trackH);
-            gg.blitSprite(SCROLLER_SPRITE, this.scrollbarX, thumbY, 6, thumbH);
+            UiCompat.renderScrollbar(gg, this.scrollbarX, this.contentTop, trackH, thumbY, thumbH);
         }
 
         // 8. Transient release-to-apply badge (only shown while dragging heavy sliders)
@@ -1009,7 +1001,7 @@ public final class AsyncWarpSettingsScreen extends Screen {
 
         // 10. Advanced confirmation modal overlay
         if (this.confirmingAdvanced) {
-            renderConfirmModal(gg, menuTex, mouseX, mouseY, partialTick);
+            renderConfirmModal(gg, mouseX, mouseY, partialTick);
         }
     }
 
@@ -1063,7 +1055,7 @@ public final class AsyncWarpSettingsScreen extends Screen {
         }
     }
 
-    private void renderConfirmModal(GuiGraphics gg, ResourceLocation menuTex, int mouseX, int mouseY, float partialTick) {
+    private void renderConfirmModal(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
         // Flush deferred background text/fills before drawing the modal veil & box on top
         gg.flush();
         gg.pose().pushPose();
@@ -1075,7 +1067,7 @@ public final class AsyncWarpSettingsScreen extends Screen {
         gg.pose().translate(0.0F, 0.0F, 10.0F);
         gg.fill(this.modalX, this.modalY, this.modalX + this.modalW, this.modalY + this.modalH, 0xF4121212);
         gg.flush();
-        Screen.renderMenuBackgroundTexture(gg, menuTex, this.modalX, this.modalY, 0.0F, 0.0F, this.modalW, this.modalH);
+        UiCompat.renderPanelBackground(gg, this.inWorld, false, this.modalX, this.modalY, this.modalW, this.modalH);
         gg.fill(this.modalX, this.modalY, this.modalX + this.modalW, this.modalY + this.modalH, 0x60000000);
         gg.renderOutline(this.modalX - 1, this.modalY - 1, this.modalW + 2, this.modalH + 2, COL_OUTER_SHADOW);
         gg.renderOutline(this.modalX, this.modalY, this.modalW, this.modalH, COL_BORDER);
@@ -1203,7 +1195,11 @@ public final class AsyncWarpSettingsScreen extends Screen {
     }
 
     @Override
+    //? if >=1.21 {
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+    //?} else {
+    /*public boolean mouseScrolled(double mouseX, double mouseY, double scrollY) {
+    *///?}
         if (this.confirmingAdvanced) {
             return true;
         }
@@ -1214,7 +1210,11 @@ public final class AsyncWarpSettingsScreen extends Screen {
             updateContentWidgetPositions();
             return true;
         }
+        //? if >=1.21 {
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+        //?} else {
+        /*return super.mouseScrolled(mouseX, mouseY, scrollY);
+        *///?}
     }
 
     @Override
@@ -1398,7 +1398,11 @@ public final class AsyncWarpSettingsScreen extends Screen {
         if (dir == null) return;
         try {
             Files.createDirectories(dir);
+            //? if >=1.21 {
             Util.getPlatform().openPath(dir);
+            //?} else {
+            /*Util.getPlatform().openFile(dir.toFile());
+            *///?}
         } catch (Throwable t) {
             this.focusedDescription = Component.literal("§c" + t.getMessage());
         }

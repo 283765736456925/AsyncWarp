@@ -2,7 +2,11 @@ package com.fpsgogogo.asyncwarp.core;
 
 import com.fpsgogogo.asyncwarp.input.MovementInputProbe;
 import net.minecraft.client.Camera;
+//? if >=1.21 {
 import net.minecraft.client.DeltaTracker;
+//?} else {
+/*import net.minecraft.client.Timer;
+*///?}
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
@@ -573,7 +577,11 @@ public final class CameraTrajectoryTracker {
      * Called at the end of runTick's tick loop (before rendering) to gently PLL-lock tickOriginNanos
      * to DeltaTracker without introducing +-1ms integer-millisecond velocity sawtooth.
      */
+    //? if >=1.21 {
     public void syncPhase(Minecraft mc, DeltaTracker timer) {
+    //?} else {
+    /*public void syncPhase(Minecraft mc, Timer timer) {
+    *///?}
         ClientLevel level = mc.level;
         Entity entity = mc.getCameraEntity() != null ? mc.getCameraEntity() : mc.player;
         if (level == null || entity == null) {
@@ -585,7 +593,11 @@ public final class CameraTrajectoryTracker {
         boolean frozen = mc.isPaused()
                 || mc.screen != null
                 || detached
+                //? if >=1.21 {
                 || level.tickRateManager().isEntityFrozen(entity);
+                //?} else {
+                /*;
+                *///?}
         boolean bobEnabled = mc.options.bobView().get() && !detached && (entity instanceof Player);
 
         boolean stateChanged = !cur.valid
@@ -608,9 +620,17 @@ public final class CameraTrajectoryTracker {
             cur = this.latest;
         }
 
+        //? if >=1.21 {
         double msPerTick = Math.max(10.0, level.tickRateManager().millisecondsPerTick());
+        //?} else {
+        /*double msPerTick = 50.0;
+        *///?}
         double periodNs = msPerTick * 1_000_000.0;
+        //? if >=1.21 {
         float residual = timer != null ? timer.getGameTimeDeltaPartialTick(true) : 0.0f;
+        //?} else {
+        /*float residual = timer != null ? timer.partialTick : 0.0f;
+        *///?}
         if (residual < 0.0f) residual = 0.0f;
         else if (residual > 1.0f) residual = 1.0f;
 
@@ -837,12 +857,20 @@ public final class CameraTrajectoryTracker {
         boolean frozen = mc.isPaused()
                 || mc.screen != null
                 || detached
+                //? if >=1.21 {
                 || level.tickRateManager().isEntityFrozen(entity);
+                //?} else {
+                /*;
+                *///?}
 
         boolean flying = (entity instanceof Player pl) && (pl.getAbilities().flying || pl.isFallFlying());
         double tickSpeedBlocks = discontinuity ? 0.0 : Math.sqrt(stepSq);
 
+        //? if >=1.21 {
         double msPerTick = Math.max(10.0, level.tickRateManager().millisecondsPerTick());
+        //?} else {
+        /*double msPerTick = 50.0;
+        *///?}
         double periodNs = msPerTick * 1_000_000.0;
 
         filteredOriginNanos = computeNextFilteredOrigin(

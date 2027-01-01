@@ -1,7 +1,11 @@
 package com.fpsgogogo.asyncwarp.mixin;
 
 import com.fpsgogogo.asyncwarp.core.DeltaTrackerTimerAccess;
+//? if >=1.21 {
 import net.minecraft.client.DeltaTracker;
+//?} else {
+/*import net.minecraft.client.Timer;
+*///?}
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -11,17 +15,16 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Preserves accurate per-rendered-frame {@code realtimeDeltaTicks} and {@code deltaTicks} when
- * AsyncWarp's non-tick-blocking world render gate skips {@code GameRenderer.render()} on intermediate
- * {@code Minecraft.runTick()} iterations.
- *
- * <p>Without accumulation, each skipped ~0.3ms–1.0ms loop calls {@code advanceTime()} and overwrites
- * {@code realtimeDeltaTicks}/{@code deltaTicks} with 0–1ms (0.00–0.02 ticks), causing delta-driven
- * UI/HUD animations (such as Amendments' smooth hotbar selection) to play 10x–60x too slowly.
- * {@code deltaTickResidual} is left completely untouched so 20Hz client ticks remain exact.
+ * Preserves accurate per-rendered-frame delta ticks when AsyncWarp's non-tick-blocking world render
+ * gate skips {@code GameRenderer.render()} on intermediate {@code Minecraft.runTick()} iterations.
  */
+//? if >=1.21 {
 @Mixin(DeltaTracker.Timer.class)
+//?} else {
+/*@Mixin(Timer.class)
+*///?}
 public abstract class DeltaTrackerTimerMixin implements DeltaTrackerTimerAccess {
+    //? if >=1.21 {
     @Shadow
     private float deltaTicks;
 
@@ -61,4 +64,30 @@ public abstract class DeltaTrackerTimerMixin implements DeltaTrackerTimerAccess 
             this.asyncwarp$carriedGameDeltaTicks = 0.0f;
         }
     }
+    //?} else {
+    /*@Shadow
+    public float tickDelta;
+
+    @Unique
+    private float asyncwarp$carriedTickDelta = 0.0f;
+
+    @Unique
+    private boolean asyncwarp$carryNextAdvance = false;
+
+    @Inject(method = "advanceTime", at = @At("RETURN"))
+    private void asyncwarp$accumulateTickDelta(long gameTime, CallbackInfoReturnable<Integer> cir) {
+        if (this.asyncwarp$carryNextAdvance) {
+            this.tickDelta += this.asyncwarp$carriedTickDelta;
+        }
+        this.asyncwarp$carriedTickDelta = this.tickDelta;
+    }
+
+    @Override
+    public void asyncwarp$onRenderLoopCompleted(boolean renderSkipped) {
+        this.asyncwarp$carryNextAdvance = renderSkipped;
+        if (!renderSkipped) {
+            this.asyncwarp$carriedTickDelta = 0.0f;
+        }
+    }
+    *///?}
 }

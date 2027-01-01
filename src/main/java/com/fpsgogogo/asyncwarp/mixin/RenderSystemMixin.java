@@ -13,7 +13,8 @@ public abstract class RenderSystemMixin {
             method = "flipFrame",
             at = @At(
                     value = "INVOKE",
-                    target = "Lorg/lwjgl/glfw/GLFW;glfwSwapBuffers(J)V"
+                    target = "Lorg/lwjgl/glfw/GLFW;glfwSwapBuffers(J)V",
+                    remap = false
             )
     )
     private static void asyncwarp$skipOrMeasureGlSwap(long windowId, Operation<Void> original) {

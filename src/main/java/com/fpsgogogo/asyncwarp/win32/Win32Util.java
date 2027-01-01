@@ -49,7 +49,9 @@ public final class Win32Util {
 
     public static int getRawInputData(long hRawInput, int uiCommand, long pData, long pcbSize, int cbSizeHeader) {
         if (FN_GET_RAW_INPUT_DATA == 0L) return -1;
-        return JNI.callPPPI(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader, FN_GET_RAW_INPUT_DATA);
+        // On Windows x64 ABI, arg2 (UINT uiCommand) sits in RDX (zero-extended) and arg5 (UINT cbSizeHeader) on stack.
+        // Using callPPPPI(long, long, long, long, int, long) works across both LWJGL 3.3.1 (1.20.1) and 3.3.3 (1.21.1).
+        return JNI.callPPPPI(hRawInput, Integer.toUnsignedLong(uiCommand), pData, pcbSize, cbSizeHeader, FN_GET_RAW_INPUT_DATA);
     }
 
     public static void postQuitMessage(int exitCode) {

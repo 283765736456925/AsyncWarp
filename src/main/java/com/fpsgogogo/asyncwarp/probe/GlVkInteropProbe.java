@@ -572,8 +572,9 @@ public final class GlVkInteropProbe {
             return null;
         }
         try {
+            // Target Vulkan 1.2 (SPIR-V 1.5) to avoid a spirv-opt bug in LWJGL 3.3.1's shaderc.
             Shaderc.shaderc_compile_options_set_target_env(
-                    options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_3);
+                    options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_2);
             Shaderc.shaderc_compile_options_set_optimization_level(
                     options, Shaderc.shaderc_optimization_level_performance);
             long res = Shaderc.shaderc_compile_into_spv(

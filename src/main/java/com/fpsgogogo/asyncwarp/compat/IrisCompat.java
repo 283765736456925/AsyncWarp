@@ -122,85 +122,136 @@ public final class IrisCompat {
         synchronized (IrisCompat.class) {
             if (probed) return;
             try {
-                Class<?> irisCls = Class.forName("net.irisshaders.iris.Iris");
-                mIsPackInUseQuick = irisCls.getMethod("isPackInUseQuick");
+                // Support both Iris/Oculus 1.7+ (net.irisshaders.iris) and Oculus 1.6.x on Forge 1.20.1 (net.coderbot.iris)
+                String pkg = "net.irisshaders.iris";
+                Class<?> irisCls;
+                try {
+                    irisCls = Class.forName(pkg + ".Iris");
+                } catch (ClassNotFoundException e) {
+                    pkg = "net.coderbot.iris";
+                    irisCls = Class.forName(pkg + ".Iris");
+                }
+                try {
+                    mIsPackInUseQuick = irisCls.getMethod("isPackInUseQuick");
+                } catch (NoSuchMethodException e) {
+                    mIsPackInUseQuick = irisCls.getMethod("isPackInUse");
+                }
                 mGetCurrentPackName = irisCls.getMethod("getCurrentPackName");
                 mGetPipelineManager = irisCls.getMethod("getPipelineManager");
 
                 try {
                     mGetIrisConfig = irisCls.getMethod("getIrisConfig");
                     mReload = irisCls.getMethod("reload");
-                    mGetStoredError = irisCls.getMethod("getStoredError");
                     mGetShaderpacksDirectory = irisCls.getMethod("getShaderpacksDirectory");
-                    mGetShaderpacksDirectoryManager = irisCls.getMethod("getShaderpacksDirectoryManager");
 
-                    Class<?> cfgCls = Class.forName("net.irisshaders.iris.config.IrisConfig");
+                    Class<?> cfgCls = Class.forName(pkg + ".config.IrisConfig");
                     mCfgGetShaderPackName = cfgCls.getMethod("getShaderPackName");
                     mCfgSetShaderPackName = cfgCls.getMethod("setShaderPackName", String.class);
                     mCfgAreShadersEnabled = cfgCls.getMethod("areShadersEnabled");
                     mCfgSetShadersEnabled = cfgCls.getMethod("setShadersEnabled", boolean.class);
                     mCfgSave = cfgCls.getMethod("save");
-
-                    Class<?> mgrCls = Class.forName("net.irisshaders.iris.shaderpack.discovery.ShaderpackDirectoryManager");
-                    mDirMgrEnumerate = mgrCls.getMethod("enumerate");
                 } catch (Throwable cfgErr) {
                     mGetIrisConfig = null;
-                    LOG.warn("[AsyncWarp][Iris] Iris config/shaderpack management API unavailable: {}", cfgErr.getMessage());
+                    LOG.warn("[AsyncWarp][Iris] Iris/Oculus config/shaderpack management API unavailable: {}", cfgErr.getMessage());
                 }
 
-                Class<?> pmCls = Class.forName("net.irisshaders.iris.pipeline.PipelineManager");
+                try {
+                    mGetStoredError = irisCls.getMethod("getStoredError");
+                } catch (Throwable ignored) {
+                    mGetStoredError = null;
+                }
+
+                try {
+                    mGetShaderpacksDirectoryManager = irisCls.getMethod("getShaderpacksDirectoryManager");
+                    Class<?> mgrCls = Class.forName(pkg + ".shaderpack.discovery.ShaderpackDirectoryManager");
+                    mDirMgrEnumerate = mgrCls.getMethod("enumerate");
+                } catch (Throwable ignored) {
+                    mGetShaderpacksDirectoryManager = null;
+                    mDirMgrEnumerate = null;
+                }
+
+                Class<?> pmCls = Class.forName(pkg + ".pipeline.PipelineManager");
                 mGetPipelineNullable = pmCls.getMethod("getPipelineNullable");
 
-                cIrisRenderingPipeline = Class.forName("net.irisshaders.iris.pipeline.IrisRenderingPipeline");
-                fRenderTargets = cIrisRenderingPipeline.getDeclaredField("renderTargets");
+                try {
+                    cIrisRenderingPipeline = Class.forName(pkg + ".pipeline.IrisRenderingPipeline");
+                } catch (ClassNotFoundException e) {
+                    // Oculus 1.6.x / Iris 1.6.x class name
+                    cIrisRenderingPipeline = Class.forName(pkg + ".pipeline.newshader.NewWorldRenderingPipeline");
+                }
+                fRenderTargets = findDeclaredField(cIrisRenderingPipeline, "renderTargets");
+                if (fRenderTargets == null) {
+                    throw new NoSuchFieldException("renderTargets on " + cIrisRenderingPipeline.getName());
+                }
                 fRenderTargets.setAccessible(true);
 
-                Class<?> rtCls = Class.forName("net.irisshaders.iris.targets.RenderTargets");
+                String targetsPkg = pkg + ".targets";
+                Class<?> rtCls;
+                try {
+                    rtCls = Class.forName(targetsPkg + ".RenderTargets");
+                } catch (ClassNotFoundException e) {
+                    targetsPkg = pkg + ".rendertarget";
+                    rtCls = Class.forName(targetsPkg + ".RenderTargets");
+                }
                 mRtGetWidth = rtCls.getMethod("getCurrentWidth");
                 mRtGetHeight = rtCls.getMethod("getCurrentHeight");
                 mRtGetDepthTexture = rtCls.getMethod("getDepthTexture");
                 mRtGetDepthNoTranslucents = rtCls.getMethod("getDepthTextureNoTranslucents");
                 mRtGetDepthNoHand = rtCls.getMethod("getDepthTextureNoHand");
 
-                Class<?> dtCls = Class.forName("net.irisshaders.iris.targets.DepthTexture");
+                Class<?> dtCls = Class.forName(targetsPkg + ".DepthTexture");
                 mDepthTexGetId = dtCls.getMethod("getTextureId");
 
                 try {
-                    fRtOwnedFramebuffers = rtCls.getDeclaredField("ownedFramebuffers");
+                    fRtOwnedFramebuffers = findDeclaredField(rtCls, "ownedFramebuffers");
+                    fRtTargets = findDeclaredField(rtCls, "targets");
+                    if (fRtOwnedFramebuffers == null || fRtTargets == null) {
+                        throw new NoSuchFieldException("ownedFramebuffers/targets on " + rtCls.getName());
+                    }
                     fRtOwnedFramebuffers.setAccessible(true);
-                    fRtTargets = rtCls.getDeclaredField("targets");
                     fRtTargets.setAccessible(true);
 
-                    Class<?> glFbCls = Class.forName("net.irisshaders.iris.gl.framebuffer.GlFramebuffer");
+                    Class<?> glFbCls = Class.forName(pkg + ".gl.framebuffer.GlFramebuffer");
                     mGlFbGetId = glFbCls.getMethod("getId");
                     mGlFbHasDepth = glFbCls.getMethod("hasDepthAttachment");
                     mGlFbGetColorAttachment = glFbCls.getMethod("getColorAttachment", int.class);
 
-                    Class<?> irisRtCls = Class.forName("net.irisshaders.iris.targets.RenderTarget");
+                    Class<?> irisRtCls = Class.forName(targetsPkg + ".RenderTarget");
                     mIrisRtGetMainTex = irisRtCls.getMethod("getMainTexture");
                     mIrisRtGetAltTex = irisRtCls.getMethod("getAltTexture");
                     mIrisRtGetWidth = irisRtCls.getMethod("getWidth");
                     mIrisRtGetHeight = irisRtCls.getMethod("getHeight");
                 } catch (Throwable fboReflectErr) {
                     fRtOwnedFramebuffers = null;
-                    LOG.warn("[AsyncWarp][Iris] Iris FBO introspection unavailable: {}", fboReflectErr.getMessage());
+                    LOG.warn("[AsyncWarp][Iris] Iris/Oculus FBO introspection unavailable: {}", fboReflectErr.getMessage());
                 }
 
                 try {
                     fRtIrisDepthVersion = RenderTarget.class.getDeclaredField("iris$depthBufferVersion");
                     fRtIrisDepthVersion.setAccessible(true);
+                } catch (NoSuchFieldException nsf) {
+                    fRtIrisDepthVersion = null;
+                    LOG.warn("[AsyncWarp][Iris] MixinRenderTarget iris$depthBufferVersion not found: {}", nsf.getMessage());
+                }
+                try {
                     fRtIrisColorVersion = RenderTarget.class.getDeclaredField("iris$colorBufferVersion");
                     fRtIrisColorVersion.setAccessible(true);
                 } catch (NoSuchFieldException nsf) {
-                    LOG.warn("[AsyncWarp][Iris] MixinRenderTarget version fields not found: {}", nsf.getMessage());
+                    fRtIrisColorVersion = null;
+                    LOG.warn("[AsyncWarp][Iris] MixinRenderTarget iris$colorBufferVersion not found: {}", nsf.getMessage());
                 }
 
                 try {
-                    Class<?> srCls = Class.forName("net.irisshaders.iris.shadows.ShadowRenderer");
+                    Class<?> srCls = Class.forName(pkg + ".shadows.ShadowRenderer");
                     fShadowRendererActive = srCls.getField("ACTIVE");
                 } catch (Throwable srErr) {
-                    fShadowRendererActive = null;
-                    LOG.warn("[AsyncWarp][Iris] ShadowRenderer.ACTIVE field unavailable: {}", srErr.getMessage());
+                    try {
+                        Class<?> srCls = Class.forName(pkg + ".pipeline.ShadowRenderer");
+                        fShadowRendererActive = srCls.getField("ACTIVE");
+                    } catch (Throwable srErr2) {
+                        fShadowRendererActive = null;
+                        LOG.warn("[AsyncWarp][Iris] ShadowRenderer.ACTIVE field unavailable: {}", srErr.getMessage());
+                    }
                 }
 
                 try {
@@ -208,51 +259,52 @@ public final class IrisCompat {
                     mGetShaderPackOptionQueue = irisCls.getMethod("getShaderPackOptionQueue");
                     mClearShaderPackOptionQueue = irisCls.getMethod("clearShaderPackOptionQueue");
 
-                    Class<?> packCls = Class.forName("net.irisshaders.iris.shaderpack.ShaderPack");
+                    Class<?> packCls = Class.forName(pkg + ".shaderpack.ShaderPack");
                     mPackGetOptions = packCls.getMethod("getShaderPackOptions");
                     mPackGetLanguageMap = packCls.getMethod("getLanguageMap");
-                    mPackGetMenuContainer = packCls.getMethod("getMenuContainer");
 
-                    Class<?> optsCls = Class.forName("net.irisshaders.iris.shaderpack.option.ShaderPackOptions");
+                    Class<?> optsCls = Class.forName(pkg + ".shaderpack.option.ShaderPackOptions");
                     mOptsGetOptionSet = optsCls.getMethod("getOptionSet");
                     mOptsGetOptionValues = optsCls.getMethod("getOptionValues");
 
-                    Class<?> optSetCls = Class.forName("net.irisshaders.iris.shaderpack.option.OptionSet");
+                    Class<?> optSetCls = Class.forName(pkg + ".shaderpack.option.OptionSet");
                     mOptSetGetBooleans = optSetCls.getMethod("getBooleanOptions");
                     mOptSetGetStrings = optSetCls.getMethod("getStringOptions");
 
-                    Class<?> mergedBoolCls = Class.forName("net.irisshaders.iris.shaderpack.option.MergedBooleanOption");
+                    Class<?> mergedBoolCls = Class.forName(pkg + ".shaderpack.option.MergedBooleanOption");
                     mMergedBoolGetOption = mergedBoolCls.getMethod("getOption");
 
-                    Class<?> mergedStrCls = Class.forName("net.irisshaders.iris.shaderpack.option.MergedStringOption");
+                    Class<?> mergedStrCls = Class.forName(pkg + ".shaderpack.option.MergedStringOption");
                     mMergedStrGetOption = mergedStrCls.getMethod("getOption");
 
-                    Class<?> boolOptCls = Class.forName("net.irisshaders.iris.shaderpack.option.BooleanOption");
+                    Class<?> boolOptCls = Class.forName(pkg + ".shaderpack.option.BooleanOption");
                     mBoolOptGetDefault = boolOptCls.getMethod("getDefaultValue");
                     mBoolOptGetComment = boolOptCls.getMethod("getComment");
 
-                    Class<?> strOptCls = Class.forName("net.irisshaders.iris.shaderpack.option.StringOption");
+                    Class<?> strOptCls = Class.forName(pkg + ".shaderpack.option.StringOption");
                     mStrOptGetDefault = strOptCls.getMethod("getDefaultValue");
                     mStrOptGetAllowed = strOptCls.getMethod("getAllowedValues");
                     mStrOptGetComment = strOptCls.getMethod("getComment");
 
-                    Class<?> optValsCls = Class.forName("net.irisshaders.iris.shaderpack.option.values.OptionValues");
+                    Class<?> optValsCls = Class.forName(pkg + ".shaderpack.option.values.OptionValues");
                     mOptValsGetBoolOrDef = optValsCls.getMethod("getBooleanValueOrDefault", String.class);
                     mOptValsGetStrOrDef = optValsCls.getMethod("getStringValueOrDefault", String.class);
 
-                    Class<?> langCls = Class.forName("net.irisshaders.iris.shaderpack.LanguageMap");
+                    Class<?> langCls = Class.forName(pkg + ".shaderpack.LanguageMap");
                     mLangGetLanguages = langCls.getMethod("getLanguages");
                     mLangGetTranslations = langCls.getMethod("getTranslations", String.class);
 
                     try {
-                        Class<?> menuCls = Class.forName("net.irisshaders.iris.shaderpack.option.menu.OptionMenuContainer");
+                        mPackGetMenuContainer = packCls.getMethod("getMenuContainer");
+                        Class<?> menuCls = Class.forName(pkg + ".shaderpack.option.menu.OptionMenuContainer");
                         fMenuMainScreen = menuCls.getField("mainScreen");
                         fMenuSubScreens = menuCls.getField("subScreens");
-                        Class<?> screenCls = Class.forName("net.irisshaders.iris.shaderpack.option.menu.OptionMenuElementScreen");
+                        Class<?> screenCls = Class.forName(pkg + ".shaderpack.option.menu.OptionMenuElementScreen");
                         fScreenElements = screenCls.getField("elements");
-                        cMenuOptionElement = Class.forName("net.irisshaders.iris.shaderpack.option.menu.OptionMenuOptionElement");
+                        cMenuOptionElement = Class.forName(pkg + ".shaderpack.option.menu.OptionMenuOptionElement");
                         fMenuElemOptionId = cMenuOptionElement.getField("optionId");
                     } catch (Throwable menuErr) {
+                        mPackGetMenuContainer = null;
                         fMenuMainScreen = null;
                         fMenuSubScreens = null;
                         fScreenElements = null;
@@ -271,8 +323,8 @@ public final class IrisCompat {
                 }
 
                 irisPresent = true;
-                LOG.info("[AsyncWarp][Iris] Detected Iris shader mod; reflection bridge active (versionFields={}).",
-                        fRtIrisDepthVersion != null && fRtIrisColorVersion != null);
+                LOG.info("[AsyncWarp][Iris] Detected Iris/Oculus shader mod ({}); reflection bridge active (versionFields={}).",
+                        pkg, fRtIrisDepthVersion != null && fRtIrisColorVersion != null);
             } catch (ClassNotFoundException ignored) {
                 irisPresent = false;
             } catch (Throwable t) {
@@ -500,8 +552,8 @@ public final class IrisCompat {
             // Collect visible menu option IDs so semantic fallback avoids internal constants.
             boolean hasMenuInfo = false;
             Set<String> visibleIds = new HashSet<>();
-            if (fMenuMainScreen != null && fMenuSubScreens != null && fScreenElements != null
-                    && cMenuOptionElement != null && fMenuElemOptionId != null) {
+            if (mPackGetMenuContainer != null && fMenuMainScreen != null && fMenuSubScreens != null
+                    && fScreenElements != null && cMenuOptionElement != null && fMenuElemOptionId != null) {
                 try {
                     Object menu = mPackGetMenuContainer.invoke(pack);
                     if (menu != null) {
@@ -849,13 +901,9 @@ public final class IrisCompat {
             int rtH = (Integer) mRtGetHeight.invoke(rts);
             if (rtW != expectedW || rtH != expectedH) return false;
 
-            int d0 = (Integer) mRtGetDepthTexture.invoke(rts);
-            Object noTrans = mRtGetDepthNoTranslucents.invoke(rts);
-            Object noHand = mRtGetDepthNoHand.invoke(rts);
-            if (noTrans == null || noHand == null) return false;
-
-            int d1 = (Integer) mDepthTexGetId.invoke(noTrans);
-            int d2 = (Integer) mDepthTexGetId.invoke(noHand);
+            int d0 = extractDepthTextureId(mRtGetDepthTexture.invoke(rts));
+            int d1 = extractDepthTextureId(mRtGetDepthNoTranslucents.invoke(rts));
+            int d2 = extractDepthTextureId(mRtGetDepthNoHand.invoke(rts));
             if (d0 <= 0 || d1 <= 0 || d2 <= 0) return false;
 
             outD0D1D2[0] = d0;
@@ -866,6 +914,28 @@ public final class IrisCompat {
             // Transiently safe during shader reload or dimension change
             return false;
         }
+    }
+
+    private static Field findDeclaredField(Class<?> cls, String name) {
+        Class<?> cur = cls;
+        while (cur != null && cur != Object.class) {
+            try {
+                return cur.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static int extractDepthTextureId(Object depthObj) throws Exception {
+        if (depthObj == null) return 0;
+        if (depthObj instanceof Integer i) return i;
+        if (mDepthTexGetId != null) {
+            Object id = mDepthTexGetId.invoke(depthObj);
+            if (id instanceof Integer i) return i;
+        }
+        return 0;
     }
 
     /**
@@ -904,8 +974,19 @@ public final class IrisCompat {
 
                 int color0 = (Integer) mGlFbGetColorAttachment.invoke(fb, 0);
                 if (color0 > 0) {
-                    Object[] targets = (Object[]) fRtTargets.get(rts);
-                    if (targets != null) {
+                    Object targetsObj = fRtTargets.get(rts);
+                    if (targetsObj instanceof Object[] targets) {
+                        for (Object rt : targets) {
+                            if (rt == null) continue;
+                            int mainTex = (Integer) mIrisRtGetMainTex.invoke(rt);
+                            int altTex = (Integer) mIrisRtGetAltTex.invoke(rt);
+                            if (mainTex == color0 || altTex == color0) {
+                                int w = (Integer) mIrisRtGetWidth.invoke(rt);
+                                int h = (Integer) mIrisRtGetHeight.invoke(rt);
+                                return w == expectedW && h == expectedH;
+                            }
+                        }
+                    } else if (targetsObj instanceof Iterable<?> targets) {
                         for (Object rt : targets) {
                             if (rt == null) continue;
                             int mainTex = (Integer) mIrisRtGetMainTex.invoke(rt);

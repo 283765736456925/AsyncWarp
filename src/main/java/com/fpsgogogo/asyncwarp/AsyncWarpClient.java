@@ -9,6 +9,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+//? if neoforge {
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -21,9 +22,24 @@ import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.client.settings.KeyConflictContext;
 import net.neoforged.neoforge.common.NeoForge;
+//?} else {
+/*import net.minecraftforge.client.ConfigScreenHandler;
+import net.minecraftforge.client.event.CustomizeGuiOverlayEvent;
+import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
+import net.minecraftforge.client.event.RenderGuiOverlayEvent;
+import net.minecraftforge.client.settings.KeyConflictContext;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.fml.ModLoadingContext;
+import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
+import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+*///?}
 import org.lwjgl.glfw.GLFW;
 
+//? if neoforge {
 @Mod(value = AsyncWarpMod.MOD_ID, dist = Dist.CLIENT)
+//?}
 public class AsyncWarpClient {
     private static final String KEY_CATEGORY = "key.categories.asyncwarp";
 
@@ -35,6 +51,7 @@ public class AsyncWarpClient {
             KEY_CATEGORY
     );
 
+    //? if neoforge {
     public AsyncWarpClient(IEventBus modEventBus, ModContainer container) {
         AsyncWarpMod.LOGGER.info("[AsyncWarp] Client entrypoint loaded.");
         container.registerExtensionPoint(
@@ -47,6 +64,22 @@ public class AsyncWarpClient {
         NeoForge.EVENT_BUS.addListener(this::onDebugText);
         NeoForge.EVENT_BUS.addListener(this::onRenderGuiLayerPost);
     }
+    //?} else {
+    /*public static void initForge() {
+        AsyncWarpClient client = new AsyncWarpClient();
+        AsyncWarpMod.LOGGER.info("[AsyncWarp] Client entrypoint loaded (Forge).");
+        ModLoadingContext.get().registerExtensionPoint(
+                ConfigScreenHandler.ConfigScreenFactory.class,
+                () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new AsyncWarpSettingsScreen(parent))
+        );
+        IEventBus modEventBus = FMLJavaModLoadingContext.get().getModEventBus();
+        modEventBus.addListener(client::onRegisterKeyMappings);
+        modEventBus.addListener(client::onClientSetup);
+        MinecraftForge.EVENT_BUS.addListener(client::onClientTickPost);
+        MinecraftForge.EVENT_BUS.addListener(client::onDebugText);
+        MinecraftForge.EVENT_BUS.addListener(client::onRenderGuiOverlayPost);
+    }
+    *///?}
 
     public static String getOpenSettingsKeyLabel() {
         return KEY_OPEN_SETTINGS.getTranslatedKeyMessage().getString();
@@ -88,7 +121,20 @@ public class AsyncWarpClient {
         }
     }
 
+    //? if neoforge {
     private void onClientTickPost(ClientTickEvent.Post event) {
+        handleClientTickPost();
+    }
+    //?} else {
+    /*private void onClientTickPost(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) {
+            return;
+        }
+        handleClientTickPost();
+    }
+    *///?}
+
+    private void handleClientTickPost() {
         Minecraft mc = Minecraft.getInstance();
 
         // 4Hz JSON config hot-reload
@@ -105,10 +151,22 @@ public class AsyncWarpClient {
     }
 
     private void onDebugText(CustomizeGuiOverlayEvent.DebugText event) {
+        //? if <1.21 {
+        /*Minecraft mc = Minecraft.getInstance();
+        if (mc == null || !mc.options.renderDebug) {
+            return;
+        }
+        *///?}
         AsyncWarpController.get().appendF3Lines(event.getRight());
     }
 
+    //? if neoforge {
     private void onRenderGuiLayerPost(RenderGuiLayerEvent.Post event) {
         TelemetryHudOverlay.onRenderGuiLayerPost(event);
     }
+    //?} else {
+    /*private void onRenderGuiOverlayPost(RenderGuiOverlayEvent.Post event) {
+        TelemetryHudOverlay.onRenderGuiOverlayPost(event);
+    }
+    *///?}
 }

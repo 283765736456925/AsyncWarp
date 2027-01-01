@@ -691,7 +691,7 @@ public final class BenchmarkSession {
                 this.currentPassShaders = true;
                 this.noticeFramesLeft = 2;
                 this.runState = RunState.SHADER_SWITCH_NOTICE;
-            } else if (mc.levelRenderer != null && !mc.levelRenderer.hasRenderedAllSections()) {
+            } else if (mc.levelRenderer != null && !hasRenderedAllWorldChunks(mc)) {
                 beginChunkSettle(true);
             } else {
                 beginPass(true);
@@ -702,7 +702,7 @@ public final class BenchmarkSession {
                 this.pendingIrisAction = PendingIrisAction.START_NO_SHADER_PASS;
                 this.noticeFramesLeft = 2;
                 this.runState = RunState.SHADER_SWITCH_NOTICE;
-            } else if (mc.levelRenderer != null && !mc.levelRenderer.hasRenderedAllSections()) {
+            } else if (mc.levelRenderer != null && !hasRenderedAllWorldChunks(mc)) {
                 beginChunkSettle(false);
             } else {
                 beginPass(false);
@@ -752,8 +752,8 @@ public final class BenchmarkSession {
 
         long now = System.nanoTime();
         if (this.runState == RunState.CHUNK_REBUILD_SETTLE) {
-            boolean allBuilt = mc.levelRenderer != null && mc.levelRenderer.hasRenderedAllSections();
-            int rendered = mc.levelRenderer != null ? mc.levelRenderer.countRenderedSections() : 0;
+            boolean allBuilt = mc.levelRenderer != null && hasRenderedAllWorldChunks(mc);
+            int rendered = mc.levelRenderer != null ? countRenderedWorldChunks(mc) : 0;
             if (rendered != this.settleLastRenderedSections) {
                 this.settleLastRenderedSections = rendered;
                 this.settleLastChangeNanos = now;
@@ -1444,6 +1444,22 @@ public final class BenchmarkSession {
         } else {
             this.stabilityState = StabilityState.STABLE;
         }
+    }
+
+    private static boolean hasRenderedAllWorldChunks(Minecraft mc) {
+        //? if >=1.21 {
+        return mc.levelRenderer.hasRenderedAllSections();
+        //?} else {
+        /*return mc.levelRenderer.hasRenderedAllChunks();
+        *///?}
+    }
+
+    private static int countRenderedWorldChunks(Minecraft mc) {
+        //? if >=1.21 {
+        return mc.levelRenderer.countRenderedSections();
+        //?} else {
+        /*return mc.levelRenderer.countRenderedChunks();
+        *///?}
     }
 
     private static String tr(String key, Object... args) {

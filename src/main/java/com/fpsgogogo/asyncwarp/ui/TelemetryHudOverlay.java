@@ -5,15 +5,17 @@ import com.fpsgogogo.asyncwarp.compat.IrisCompat;
 import com.fpsgogogo.asyncwarp.config.AsyncWarpConfig;
 import com.fpsgogogo.asyncwarp.core.AsyncWarpController;
 import com.fpsgogogo.asyncwarp.telemetry.LatencyTelemetry;
-import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
+//? if neoforge {
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
+//?} else {
+/*import net.minecraftforge.client.event.RenderGuiOverlayEvent;
+import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
+*///?}
 
 import java.util.Locale;
 
@@ -28,9 +30,6 @@ public final class TelemetryHudOverlay {
     private static final int PANEL_W = 242;
     private static final int PANEL_H = 144;
     private static final long GANTT_WINDOW_NS = 120_000_000L; // 120ms rolling window
-
-    private static final ResourceLocation INWORLD_MENU_LIST_BACKGROUND =
-            ResourceLocation.withDefaultNamespace("textures/gui/inworld_menu_list_background.png");
 
     // Standard Minecraft vanilla color palette (ChatFormatting equivalents)
     private static final int COL_WHITE = 0xFFFFFFFF;
@@ -49,10 +48,23 @@ public final class TelemetryHudOverlay {
     private TelemetryHudOverlay() {
     }
 
+    //? if neoforge {
     public static void onRenderGuiLayerPost(RenderGuiLayerEvent.Post event) {
         if (!VanillaGuiLayers.BOSS_OVERLAY.equals(event.getName())) {
             return;
         }
+        renderTelemetryOverlay(event.getGuiGraphics());
+    }
+    //?} else {
+    /*public static void onRenderGuiOverlayPost(RenderGuiOverlayEvent.Post event) {
+        if (!VanillaGuiOverlay.BOSS_EVENT_PROGRESS.id().equals(event.getOverlay().id())) {
+            return;
+        }
+        renderTelemetryOverlay(event.getGuiGraphics());
+    }
+    *///?}
+
+    private static void renderTelemetryOverlay(GuiGraphics gg) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.options.hideGui) {
             return;
@@ -69,7 +81,6 @@ public final class TelemetryHudOverlay {
             return;
         }
 
-        GuiGraphics gg = event.getGuiGraphics();
         Font font = mc.font;
         int screenW = gg.guiWidth();
         int screenH = gg.guiHeight();
@@ -84,13 +95,11 @@ public final class TelemetryHudOverlay {
         LatencyTelemetry tel = LatencyTelemetry.get();
         boolean on = cfg.isEnabled() && ctrl.isPresentingActive();
 
-        // Authentic vanilla MC 1.21.1 in-world menu list backdrop + subtle dark tint + 2px header separator
+        // Authentic vanilla in-world menu list backdrop + subtle dark tint + 2px header separator
         // (kept outside drawManaged so BufferUploader blits never jump ahead of deferred RenderType.gui() fills!)
-        Screen.renderMenuBackgroundTexture(gg, INWORLD_MENU_LIST_BACKGROUND, x0, y0, 0.0F, 0.0F, PANEL_W, PANEL_H);
+        UiCompat.renderPanelBackground(gg, true, true, x0, y0, PANEL_W, PANEL_H);
         gg.fill(x0, y0, x1, y0 + PANEL_H, 0x38000000);
-        RenderSystem.enableBlend();
-        gg.blit(Screen.INWORLD_HEADER_SEPARATOR, x0 + 1, y0 + 27, 0.0F, 0.0F, PANEL_W - 2, 2, 32, 2);
-        RenderSystem.disableBlend();
+        UiCompat.renderHeaderSeparator(gg, true, x0 + 1, y0 + 27, PANEL_W - 2);
 
         // Snapshot strings & metrics once before entering the single batched drawManaged pass
         Component modeTag;
