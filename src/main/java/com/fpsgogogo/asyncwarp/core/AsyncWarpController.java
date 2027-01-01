@@ -602,6 +602,7 @@ public final class AsyncWarpController {
      *          native world FPS is below refresh rate (no 120->80 FPS VBlank step-drop).
      */
     public boolean beginWorldRenderGate(Minecraft mc, boolean renderLevel) {
+        if (overlayWindow != null) overlayWindow.pumpMessages();
         worldRenderSkippedThisLoop = false;
         AsyncWarpConfig cfg = AsyncWarpConfig.get();
         long now = System.nanoTime();
@@ -1103,7 +1104,13 @@ public final class AsyncWarpController {
         setOverscanWorldActive(false);
 
         if (shutDown) return;
-        if (!initialized && !initAttempted && mc.isGameLoadFinished()) {
+        // Keep loading screens and the title screen on GLFW. The standalone
+        // smoke test deliberately exercises Vulkan without joining a world.
+        boolean smokeTest = Boolean.getBoolean("asyncwarp.phase1SmokeTest");
+        boolean canPresent = smokeTest
+                || (mc.level != null && mc.player != null && mc.getOverlay() == null);
+        if (!initialized && !initAttempted && canPresent && (smokeTest || mc.screen == null)
+                && mc.isGameLoadFinished() && AsyncWarpConfig.get().isEnabled()) {
             ensureInitializedOnRenderThread(mc);
         }
         if (!initialized) return;
@@ -1167,7 +1174,7 @@ public final class AsyncWarpController {
             worldFpsWindowStart = now;
         }
 
-        if (!cfg.isEnabled() || fbW <= 0 || fbH <= 0 || !vulkanRenderer.isReady()) {
+        if (!canPresent || !cfg.isEnabled() || fbW <= 0 || fbH <= 0 || !vulkanRenderer.isReady()) {
             ensureLevelRendererSize(mc, fbW, fbH);
             vulkanRenderer.setOverlayVisible(false);
             overlayWindow.setVisible(false);

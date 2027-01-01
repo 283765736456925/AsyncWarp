@@ -3,6 +3,7 @@ package com.fpsgogogo.asyncwarp.win32;
 import org.lwjgl.glfw.GLFWNativeWin32;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.windows.MSG;
 import org.lwjgl.system.windows.User32;
 import org.lwjgl.system.windows.WNDCLASSEX;
 import org.lwjgl.system.windows.WindowProc;
@@ -19,8 +20,8 @@ import java.nio.ByteBuffer;
  * hosts the Vulkan Swapchain cleanly on top of the GLFW client area while letting 100% of mouse, keyboard,
  * focus, and drag events pass straight through to Minecraft.
  *
- * Threading rule: ALL Win32 create/resize/show/hide/destroy calls MUST run on the Minecraft/GLFW main thread
- * (the owner of the parent HWND) to guarantee zero cross-thread SendMessage deadlocks.
+ * The render thread owns the child HWND. With threaded GLFW polling (e.g. Ixeris),
+ * the parent belongs to another thread, which cannot dispatch the child's messages.
  */
 public final class Win32OverlayWindow {
     private static final String CLASS_NAME = "AsyncWarpVulkanOverlayClass";
@@ -108,6 +109,23 @@ public final class Win32OverlayWindow {
         this.visible = false;
         log.info("[AsyncWarp][Win32] Created click-through Vulkan child HWND=0x{} (parent=0x{}, {}x{})",
                 Long.toHexString(childHwnd), Long.toHexString(parentHwnd), width, height);
+    }
+
+    /** Called on the creating thread even on frames skipped by the render gate. */
+    public void pumpMessages() {
+        if (childHwnd == 0L) return;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            MSG msg = MSG.malloc(stack);
+            // Limit work per frame and leave GLFW's input queue alone. WM_QUIT
+            // bypasses HWND filters, so preserve it for the outer event loop.
+            for (int i = 0; i < 64 && User32.PeekMessage(msg, childHwnd, 0, 0, User32.PM_REMOVE); i++) {
+                if (msg.message() == User32.WM_QUIT) {
+                    User32.PostMessage(0L, User32.WM_QUIT, msg.wParam(), 0L);
+                    break;
+                }
+                User32.DispatchMessage(msg);
+            }
+        }
     }
 
     public long getHwnd() {
